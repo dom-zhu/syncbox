@@ -7,7 +7,10 @@
   const MAX_BYTES = 100 * 1024 * 1024; // per song
   const CHUNK = 20 * 1024 * 1024;      // uploaded in 20 MB pieces
   const ROOM_CAP = 950 * 1000 * 1000;  // free storage limit for the whole room
-  const PREFETCH_MAX = 30 * 1024 * 1024; // download big songs only when they're current/next (saves phone memory)
+  const IS_IOS_DEVICE = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  // download big songs only when they're current/next (saves phone memory; iPhones have less to spare)
+  const PREFETCH_MAX = (IS_IOS_DEVICE ? 15 : 30) * 1024 * 1024;
+  const PREFETCH_TOTAL = (IS_IOS_DEVICE ? 80 : 250) * 1024 * 1024;
   const RESYNC_MS = 20; // if this phone drifts more than this from the shared timeline, it re-locks
 
   let ctx = null;
@@ -509,13 +512,13 @@
           try {
             const r = await fetch("/api/song/" + id);
             if (r.ok) return await r.arrayBuffer();
-            if (r.status !== 404) throw new Error("HTTP " + r.status);
+            if (r.status !== 404) throw new Error(`download failed (HTTP ${r.status})`);
           } catch (e) {
-            if (i > 5) throw e;
+            if (i > 5) throw new Error(/download/.test(e.message) ? e.message : `download failed (${e.message || e.name})`);
           }
           await sleep(1500);
         }
-        throw new Error("Song not found");
+        throw new Error("song file is missing on the server");
       })();
       p.catch(() => raw.delete(id));
       raw.set(id, p);
@@ -523,22 +526,51 @@
     return raw.get(id);
   }
 
+  // Each audio engine gets a number; work started by an engine that has since
+  // been replaced (Fix sound) is ignored instead of being reported as an error.
+  let engineGen = 0;
+  function decodeOn(c, buf) {
+    return new Promise((res, rej) => {
+      let done = false;
+      const ok = (b) => { if (!done) { done = true; b ? res(b) : rej(new Error("decoder returned nothing")); } };
+      const bad = (e) => { if (!done) { done = true; rej(e || new Error("decode failed")); } };
+      try {
+        const r = c.decodeAudioData(buf, ok, bad);
+        if (r && r.then) r.then(ok, bad);
+      } catch (e) { bad(e); }
+    });
+  }
+  async function decodeBytes(ab, type) {
+    try {
+      return await decodeOn(ctx, ab.slice(0));
+    } catch (e1) {
+      // backup: decode in a separate, offline engine (works around some iPhone audio-engine states)
+      const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (OAC) {
+        try { return await decodeOn(new OAC(2, 1, ctx.sampleRate), ab.slice(0)); } catch {}
+      }
+      const name = (e1 && (e1.name || e1.message)) || "error";
+      const mbs = (ab.byteLength / 1e6).toFixed(0);
+      if (/memory|quota|range/i.test(name + (e1 && e1.message))) throw new Error(`not enough memory on this phone for this song (${mbs} MB)`);
+      throw new Error(`this phone can't read this file type (${type || "unknown"}, ${mbs} MB)`);
+    }
+  }
   function ensureDecoded(id) {
     if (buffers.has(id)) return Promise.resolve(buffers.get(id));
-    if (!decoding.has(id)) {
-      const p = (async () => {
-        const ab = await fetchRaw(id);
-        const b = await new Promise((res, rej) => {
-          const r = ctx.decodeAudioData(ab.slice(0), res, rej);
-          if (r && r.then) r.then(res, rej);
-        });
-        buffers.set(id, b);
-        return b;
-      })();
-      p.finally(() => decoding.delete(id)).catch(() => {});
-      decoding.set(id, p);
-    }
-    return decoding.get(id);
+    const cur = decoding.get(id);
+    if (cur && cur.gen === engineGen) return cur.p;
+    const gen = engineGen;
+    const entry = { gen, p: null };
+    entry.p = (async () => {
+      const ab = await fetchRaw(id);
+      const t = trackById(id);
+      const b = await decodeBytes(ab, t && t.type);
+      if (gen === engineGen) buffers.set(id, b);
+      return b;
+    })();
+    entry.p.finally(() => { if (decoding.get(id) === entry) decoding.delete(id); }).catch(() => {});
+    decoding.set(id, entry);
+    return entry.p;
   }
 
   async function loadCurrent() {
@@ -565,9 +597,12 @@
     }
     loadError = false;
     updateStatus();
+    const gen = engineGen;
     try {
       const b = await ensureDecoded(id);
-      if (!state || state.current !== id) return;
+      if (gen !== engineGen || !state || state.current !== id) return;
+      loadError = false;
+      loadErrorWhy = "";
       const t = state.tracks.find((t) => t.id === id);
       if (t && !t.duration) send({ type: "duration", id, duration: b.duration });
       reconcile();
@@ -575,7 +610,11 @@
       if (nextIsAudio) ensureDecoded(next).then(() => schedulePreNext()).catch(() => {});
     } catch (e) {
       console.error(e);
-      if (state && state.current === id) { loadError = true; updateStatus(); }
+      if (gen === engineGen && state && state.current === id && !buffers.has(id)) {
+        loadError = true;
+        loadErrorWhy = (e && e.message) || "unknown error";
+        updateStatus();
+      }
     }
   }
 
@@ -585,6 +624,9 @@
     prefetching = true;
     try {
       for (;;) {
+        let cached = 0;
+        for (const k of raw.keys()) cached += (trackById(k) || {}).size || 0;
+        if (cached > PREFETCH_TOTAL) break;
         const t = state && state.tracks.find((t) => !isYT(t) && !raw.has(t.id) && (t.size || 0) <= PREFETCH_MAX);
         if (!t) break;
         await fetchRaw(t.id).catch(() => {});
@@ -681,6 +723,7 @@
   let myStatus = "joining";
   let sentStatus = null;
   let loadError = false;
+  let loadErrorWhy = "";
   let lastLoadTry = 0;
   let stalled = false;
   function computeStatus() {
@@ -824,7 +867,7 @@
     else if (!ws || ws.readyState !== 1) { txt = "Reconnecting…"; cls += " warn"; }
     else if (!clock.ready) { txt = "Syncing clock…"; cls += " warn"; }
     else if (myStatus === "loading") { txt = "Loading song on this phone…"; cls += " warn"; }
-    else if (myStatus === "error") { txt = "This phone couldn't load this song — retrying…"; cls += " bad"; }
+    else if (myStatus === "error") { txt = `This phone couldn't load this song: ${loadErrorWhy || "unknown error"}. Retrying…`; cls += " bad"; }
     else if (myStatus === "stuck") { txt = "Not playing — tap Fix sound"; cls += " bad"; }
     else if (myStatus === "lining") { txt = "Lining up the video…"; cls += " warn"; }
     else if (myStatus === "needtap") { txt = "Tap the video once to start it on this phone"; cls += " warn"; }
@@ -1053,6 +1096,7 @@
     try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {} // iPhone: play even on silent
     const AC = window.AudioContext || window.webkitAudioContext;
     ctx = new AC({ latencyHint: "interactive" });
+    engineGen++;
     makeRouter();
     unlockOutput();
     startKeepAlive();
@@ -1073,6 +1117,7 @@
     buffers.clear();
     decoding.clear();
     loadError = false;
+    loadErrorWhy = "";
     stalled = false; stallTicks = 0; lastCt = -1; lastOutCt = 0; outStallTicks = 0; outSeenMoving = false;
     errWin = []; lastErr = null;
     clock.samples = []; clock.ready = false; // re-measure the clock from scratch

@@ -12,6 +12,10 @@
   const PREFETCH_MAX = (IS_IOS_DEVICE ? 15 : 30) * 1024 * 1024;
   const PREFETCH_TOTAL = (IS_IOS_DEVICE ? 80 : 250) * 1024 * 1024;
   const RESYNC_MS = 20; // if this phone drifts more than this from the shared timeline, it re-locks
+  // Songs that would unpack to more than this are played a piece at a time (see longplay.js).
+  // Unpacked sound is ~10x the size of an MP3, and iPhones refuse big ones.
+  const LONG_AT = (IS_IOS_DEVICE ? 160 : 600) * 1024 * 1024;
+  const FORCE_LONG = qs.get("longplay") === "1"; // testing only
 
   let ctx = null;
   let ws = null;
@@ -87,6 +91,17 @@
   let lastErr = null;
   let resyncs = 0;
 
+  // Start a song (a whole AudioBuffer, or a long one played a piece at a time)
+  // at audio-clock time c, x seconds in. Both kinds stop()/disconnect() alike.
+  function playSong(buf, c, x) {
+    if (buf.isLong) return buf.play(ctx, router.bus, c, x);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(router.bus);
+    src.start(c, x);
+    return src;
+  }
+
   function stopPlayer() {
     if (!player) return;
     player.src.onended = null;
@@ -104,10 +119,7 @@
     const x = (S - state.startAt) / 1000;
     if (x >= buf.duration - 0.05) { stopPlayer(); return; }
 
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(router.bus);
-    src.start(c, x);
+    const src = playSong(buf, c, x);
     // swap over at exactly the same instant so a re-lock is a tiny jump, not a gap
     if (player) {
       try { player.src.stop(c); } catch {}
@@ -204,10 +216,7 @@
     cancelPreNext();
     const c = ctxAtServer(at);
     if (c < ctx.currentTime + 0.2) return; // too close / already past; normal path will handle it
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(router.bus);
-    src.start(c, 0);
+    const src = playSong(buf, c, 0);
     preNext = { src, id: nextId, startAt: at, startCtx: c };
   }
 
@@ -541,9 +550,14 @@
     });
   }
   async function decodeBytes(ab, type) {
+    const info = window.LongPlay && LongPlay.probe(ab);
+    const unpacked = info ? info.duration * ctx.sampleRate * info.channels * 4 : 0;
+    if (info && (FORCE_LONG || unpacked > LONG_AT)) return LongPlay.open(ab, info);
     try {
       return await decodeOn(ctx, ab.slice(0));
     } catch (e1) {
+      // most likely out of memory: play it a piece at a time instead
+      if (info) { try { return await LongPlay.open(ab, info); } catch (e) { console.error(e); } }
       // backup: decode in a separate, offline engine (works around some iPhone audio-engine states)
       const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
       if (OAC) {
@@ -551,8 +565,8 @@
       }
       const name = (e1 && (e1.name || e1.message)) || "error";
       const mbs = (ab.byteLength / 1e6).toFixed(0);
-      if (/memory|quota|range/i.test(name + (e1 && e1.message))) throw new Error(`not enough memory on this phone for this song (${mbs} MB)`);
-      throw new Error(`this phone can't read this file type (${type || "unknown"}, ${mbs} MB)`);
+      // (iPhones report "out of memory" and "can't read this" with the same error)
+      throw new Error(`this phone couldn't unpack this song (${type || "unknown type"}, ${mbs} MB). If it's long, try it as an MP3`);
     }
   }
   function ensureDecoded(id) {
@@ -935,13 +949,27 @@
   $("#latDown").onclick = () => nudge(-10);
   renderLatency();
 
-  $("#shareBtn").onclick = async () => {
-    const url = location.origin;
-    try {
-      if (navigator.share) await navigator.share({ title: "SyncBox", text: "Join me on SyncBox", url });
-      else { await navigator.clipboard.writeText(url); $("#shareBtn").textContent = "Link copied"; setTimeout(() => ($("#shareBtn").textContent = "Invite"), 1500); }
-    } catch {}
+  // Invite: a big QR code friends can scan, plus share (AirDrop etc.) and copy
+  const inviteUrl = location.origin + "/";
+  $("#shareBtn").onclick = () => {
+    if (!$("#qr").firstChild && window.qrcode) {
+      const q = qrcode(0, "M");
+      q.addData(inviteUrl);
+      q.make();
+      $("#qr").innerHTML = q.createSvgTag({ cellSize: 8, margin: 2, scalable: true });
+    }
+    $("#inviteUrl").textContent = inviteUrl.replace(/^https?:\/\//, "").replace(/\/$/, "");
+    $("#inviteShare").classList.toggle("hidden", !navigator.share);
+    $("#invite").classList.remove("hidden");
   };
+  $("#inviteShare").onclick = () => { navigator.share({ title: "SyncBox", text: "Join me on SyncBox", url: inviteUrl }).catch(() => {}); };
+  $("#inviteCopy").onclick = async () => {
+    try { await navigator.clipboard.writeText(inviteUrl); $("#inviteCopy").textContent = "Copied"; }
+    catch { $("#inviteCopy").textContent = "Couldn't copy"; }
+    setTimeout(() => ($("#inviteCopy").textContent = "Copy link"), 1500);
+  };
+  $("#inviteClose").onclick = () => $("#invite").classList.add("hidden");
+  $("#invite").onclick = (e) => { if (e.target.id === "invite") $("#invite").classList.add("hidden"); };
 
   // YouTube links
   $("#ytAddBtn").onclick = () => {
@@ -1239,6 +1267,6 @@
     const t = outTS();
     const q = W - performance.timeOrigin;
     const c = t.c + (q - t.p) / 1000;
-    return { pos: player.offset + (c - player.startCtx), offset: clock.offset, rtt: clock.rtt, lastErr, resyncs, track: player.id, vol: router.master.gain.value, queued: !!player.queued, side: router.side, gains: Object.fromEntries(Object.entries(router.g).map(([k, g]) => [k, g.gain.value])) };
+    return { pos: player.offset + (c - player.startCtx), offset: clock.offset, rtt: clock.rtt, lastErr, resyncs, track: player.id, vol: router.master.gain.value, queued: !!player.queued, long: player.src.song ? { pieces: [...player.src.song.segs.keys()], nodes: player.src.nodes.length, shift: player.src.song.shift } : null, side: router.side, gains: Object.fromEntries(Object.entries(router.g).map(([k, g]) => [k, g.gain.value])) };
   };
 })();

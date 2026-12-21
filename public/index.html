@@ -8,6 +8,19 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="invite" class="overlay dim hidden">
+  <div class="card inviteCard">
+    <h2>Scan to join</h2>
+    <div id="qr" class="qr"></div>
+    <p id="inviteUrl" class="muted small"></p>
+    <div class="inviteBtns">
+      <button id="inviteShare" class="pill">Share link…</button>
+      <button id="inviteCopy" class="pill">Copy link</button>
+    </div>
+    <button id="inviteClose" class="primary">Done</button>
+    <p class="hint">Friends point their camera at this. iPhones: "Share link…" also does AirDrop.</p>
+  </div>
+</div>
 <div id="join" class="overlay">
   <div class="card">
     <div class="logo">
@@ -133,6 +146,8 @@
     <div id="syncInfo" class="muted small mono"></div>
   </section>
 </main>
+<script src="/qrcode.js"></script>
+<script src="/longplay.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

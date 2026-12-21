@@ -113,3 +113,10 @@ input[type=range] { width: 100%; margin: 18px 0 4px; accent-color: var(--accent)
 .ytForm input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: #24272e; outline: none; }
 .ytForm input:focus { border-color: var(--accent); }
 .ytBadge { display: inline-block; font-size: 10px; font-weight: 800; padding: 1px 5px; border-radius: 4px; background: #e33; color: #fff; vertical-align: 1px; }
+
+/* Invite: QR code */
+.overlay.dim { background: rgba(10, 11, 14, .97); z-index: 20; }
+.inviteCard h2 { margin: 0 0 14px; }
+.qr { background: #fff; border-radius: 18px; padding: 14px; width: min(78vw, 300px); margin: 0 auto; }
+.qr svg { display: block; width: 100%; height: auto; }
+.inviteBtns { display: flex; gap: 8px; justify-content: center; margin: 4px 0 14px; }

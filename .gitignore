@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+src/assets.js
+.dev.vars
+*.log

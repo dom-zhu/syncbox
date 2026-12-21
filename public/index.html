@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101114">
+<title>SyncBox</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="join" class="overlay">
+  <div class="card">
+    <div class="logo">
+      <svg viewBox="0 0 24 24" width="28" height="28"><path fill="currentColor" d="M9 18.5a3 3 0 1 1-2-2.83V5l12-2v12.5a3 3 0 1 1-2-2.83V7.4L9 8.73z"/></svg>
+    </div>
+    <h1>SyncBox</h1>
+    <p class="muted">Every phone on this page plays the same song at the same moment.</p>
+    <input id="name" placeholder="Your name" maxlength="24" autocomplete="nickname" enterkeyhint="go">
+    <button id="joinBtn" class="primary">Join</button>
+    <p class="hint">Turn your volume up. You can lock your screen — just leave this page open (don't switch to another tab or app).</p>
+  </div>
+</div>
+
+<div id="unlock" class="banner hidden">
+  <span>This phone's sound stopped.</span>
+  <button id="unlockBtn">Tap to fix sound</button>
+</div>
+
+<main id="app" class="hidden">
+  <header>
+    <div>
+      <div class="brand">SyncBox</div>
+      <div id="conn" class="muted small">Connecting…</div>
+    </div>
+    <button id="shareBtn" class="pill">Invite</button>
+  </header>
+
+  <section class="now">
+    <div id="ytWrap" class="yt hidden"><div id="ytBox"></div></div>
+    <div class="label">Now playing</div>
+    <div id="title" class="title">Nothing yet</div>
+    <div id="sub" class="muted small"></div>
+    <input id="seek" type="range" min="0" max="1000" value="0" step="1" disabled>
+    <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+    <div class="controls">
+      <button id="prev" class="round" aria-label="Previous">
+        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 5h2v14H6zm3.5 7L19 5v14z"/></svg>
+      </button>
+      <button id="play" class="round big" aria-label="Play">
+        <svg id="playIcon" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4.5v15L20 12z"/></svg>
+        <svg id="pauseIcon" class="hidden" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4h4v16H6zm8 0h4v16h-4z"/></svg>
+      </button>
+      <button id="next" class="round" aria-label="Next">
+        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M16 5h2v14h-2zM5 5l9.5 7L5 19z"/></svg>
+      </button>
+    </div>
+    <div class="volume">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h4l5-4v14l-5-4H4z"/></svg>
+      <input id="vol" type="range" min="0" max="100" value="100" step="1" aria-label="Master volume (all phones)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h4l5-4v14l-5-4H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+    </div>
+    <div class="muted small">Master volume — changes every phone</div>
+    <div id="localStatus" class="status small"></div>
+    <button id="fixBtn" class="pill fix">Fix sound</button>
+    <div class="hint">Can't hear it, or out of time? Tap <b>Fix sound</b> — you'll hear a little chime. No chime? Check the silent switch, the volume buttons, and that Bluetooth isn't connected to something else. Locking the screen is fine.</div>
+  </section>
+
+  <section id="stereoSec">
+    <div class="row">
+      <div>
+        <h2>Stereo split</h2>
+        <div class="muted small">Some phones play the left side of the song, some the right.</div>
+      </div>
+      <button id="stereoToggle" class="switch" role="switch" aria-checked="false" aria-label="Stereo split"><span></span></button>
+    </div>
+    <div id="stereoBody" class="hidden">
+      <div id="sideCard" class="side">
+        <div id="sideLetter" class="sideLetter">L</div>
+        <div class="sideText">
+          <div id="sideTitle" class="sideTitle">LEFT</div>
+          <div id="sideHelp" class="small"></div>
+        </div>
+        <button id="sideSwitch" class="pill">Switch</button>
+      </div>
+      <div class="stage">
+        <div class="col"><div class="colHead L">Left</div><div id="colL"></div></div>
+        <div class="col mid hidden" id="colCWrap"><div class="colHead C">Middle</div><div id="colC"></div></div>
+        <div class="col"><div class="colHead R">Right</div><div id="colR"></div></div>
+      </div>
+      <div id="stereoYTNote" class="hint hidden">Stereo split only works with uploaded songs. YouTube videos play normally on every phone.</div>
+      <div class="listener muted small">▲ you, the listeners, facing the phones ▲</div>
+      <div class="row" style="margin-top:10px">
+        <span class="muted small">Tap a name to move that phone.</span>
+        <button id="rebalance" class="pill">Re-split evenly</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="row">
+      <h2>Songs</h2>
+      <div class="btns">
+      <button id="ytAddBtn" class="pill">+ YouTube</button>
+      <label class="pill accent">+ Upload<input id="file" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac" hidden></label>
+      </div>
+    </div>
+    <div id="ytForm" class="ytForm hidden">
+      <input id="ytUrl" type="url" inputmode="url" placeholder="Paste a YouTube link" autocomplete="off">
+      <button id="ytSubmit" class="pill accent">Add</button>
+    </div>
+    <div id="progress" class="progress hidden"><div></div><span></span></div>
+    <ul id="tracks" class="list"></ul>
+    <p id="storage" class="muted small"></p>
+    <p id="noTracks" class="muted small">No songs yet. Tap Upload to add one from this phone.</p>
+  </section>
+
+  <section>
+    <h2>Here now <span id="count" class="muted"></span></h2>
+    <ul id="members" class="list"></ul>
+  </section>
+
+  <section>
+    <h2>This phone</h2>
+    <div class="row">
+      <span>Delay fix</span>
+      <div class="stepper">
+        <button id="latDown" aria-label="Less">−</button>
+        <span id="latVal">0 ms</span>
+        <button id="latUp" aria-label="More">+</button>
+      </div>
+    </div>
+    <p class="hint">Using Bluetooth headphones or a speaker? They add delay. If this phone sounds behind the others, tap + until it lines up.</p>
+    <div id="syncInfo" class="muted small mono"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

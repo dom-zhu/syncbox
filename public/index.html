@@ -10,7 +10,7 @@
 <body>
 <div id="invite" class="overlay dim hidden">
   <div class="card inviteCard">
-    <h2>Scan to join</h2>
+    <h2>Scan to join room <span id="inviteCode"></span></h2>
     <div id="qr" class="qr"></div>
     <p id="inviteUrl" class="muted small"></p>
     <div class="inviteBtns">
@@ -27,10 +27,26 @@
       <svg viewBox="0 0 24 24" width="28" height="28"><path fill="currentColor" d="M9 18.5a3 3 0 1 1-2-2.83V5l12-2v12.5a3 3 0 1 1-2-2.83V7.4L9 8.73z"/></svg>
     </div>
     <h1>SyncBox</h1>
-    <p class="muted">Every phone on this page plays the same song at the same moment.</p>
-    <input id="name" placeholder="Your name" maxlength="24" autocomplete="nickname" enterkeyhint="go">
-    <button id="joinBtn" class="primary">Join</button>
+    <p class="muted">Every phone in the room plays the same song at the same moment.</p>
+    <input id="name" placeholder="Your name" aria-label="Your name" maxlength="24" autocomplete="nickname" enterkeyhint="next">
+    <input id="code" class="codeInput" placeholder="Room code" aria-label="4-digit room code" maxlength="4" inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="go">
+    <div id="recent" class="recent hidden"></div>
+    <p id="joinErr" class="joinErr small hidden" role="alert"></p>
+    <button id="joinBtn" class="primary">Join room</button>
+    <button id="newRoomBtn" class="secondary">Start a new room</button>
     <p class="hint">Turn your volume up. You can lock your screen — just leave this page open (don't switch to another tab or app).</p>
+  </div>
+</div>
+
+<div id="send" class="overlay dim hidden">
+  <div class="card">
+    <h2 id="sendTitle"></h2>
+    <p class="muted small">They stay in this room too, and sending doesn't use any extra storage.</p>
+    <input id="sendCode" class="codeInput" placeholder="Room code" aria-label="4-digit code of the other room" maxlength="4" inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="send">
+    <div id="sendRecent" class="recent hidden"></div>
+    <p id="sendMsg" class="joinErr small hidden" role="alert"></p>
+    <button id="sendGo" class="primary">Send</button>
+    <button id="sendClose" class="secondary">Cancel</button>
   </div>
 </div>
 
@@ -42,10 +58,13 @@
 <main id="app" class="hidden">
   <header>
     <div>
-      <div class="brand">SyncBox</div>
+      <div class="brand">Room <span id="roomCode"></span></div>
       <div id="conn" class="muted small">Connecting…</div>
     </div>
-    <button id="shareBtn" class="pill">Invite</button>
+    <div class="btns">
+      <button id="leaveBtn" class="pill">Leave</button>
+      <button id="shareBtn" class="pill accent">Invite</button>
+    </div>
   </header>
 
   <section class="now">
@@ -111,7 +130,7 @@
 
   <section>
     <div class="row">
-      <h2>Songs</h2>
+      <h2><button id="songsToggle" class="fold" aria-expanded="true" aria-controls="songsBody"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>Songs <span id="songCount" class="muted"></span></button></h2>
       <div class="btns">
       <button id="ytAddBtn" class="pill">+ YouTube</button>
       <label class="pill accent">+ Upload<input id="file" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac" hidden></label>
@@ -122,9 +141,37 @@
       <button id="ytSubmit" class="pill accent">Add</button>
     </div>
     <div id="progress" class="progress hidden"><div></div><span></span></div>
+    <div id="songsBody">
+    <div id="tools" class="tools hidden">
+      <div class="toolRow">
+        <input id="q" type="search" placeholder="Search songs" aria-label="Search songs" autocomplete="off" enterkeyhint="search">
+        <button id="selectBtn" class="pill">Select</button>
+      </div>
+      <div class="toolRow">
+        <select id="sort" aria-label="Sort by">
+          <option value="order">Play order</option>
+          <option value="name">Name A–Z</option>
+          <option value="new">Newest first</option>
+          <option value="long">Longest first</option>
+          <option value="short">Shortest first</option>
+          <option value="big">Biggest first</option>
+          <option value="by">Added by</option>
+        </select>
+        <select id="filter" aria-label="Show"></select>
+      </div>
+      <button id="useOrder" class="pill hidden">Make this the play order for everyone</button>
+    </div>
+    <div id="selBar" class="selBar hidden">
+      <button id="selAll" class="pill">All</button>
+      <button id="selSend" class="pill accent">Send…</button>
+      <button id="selDel" class="pill">Remove</button>
+      <button id="selDone" class="pill end">Done</button>
+    </div>
     <ul id="tracks" class="list"></ul>
+    <p id="noMatch" class="muted small hidden">No songs match.</p>
     <p id="storage" class="muted small"></p>
     <p id="noTracks" class="muted small">No songs yet. Tap Upload to add one from this phone.</p>
+    </div>
   </section>
 
   <section>

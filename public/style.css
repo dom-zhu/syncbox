@@ -120,3 +120,47 @@ input[type=range] { width: 100%; margin: 18px 0 4px; accent-color: var(--accent)
 .qr { background: #fff; border-radius: 18px; padding: 14px; width: min(78vw, 300px); margin: 0 auto; }
 .qr svg { display: block; width: 100%; height: auto; }
 .inviteBtns { display: flex; gap: 8px; justify-content: center; margin: 4px 0 14px; }
+
+/* Rooms */
+.card #name { margin-bottom: 0; }
+.card .codeInput { margin: 10px 0 12px; text-align: center; font-size: 26px; font-weight: 700; letter-spacing: .3em; text-indent: .3em; font-variant-numeric: tabular-nums; }
+.card .codeInput::placeholder { font-size: 17px; font-weight: 400; letter-spacing: normal; }
+.secondary { width: 100%; padding: 12px; margin-top: 8px; border-radius: 12px; border: 1px solid var(--line); font-weight: 600; }
+.recent { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; margin-bottom: 14px; color: var(--muted); font-size: 13px; }
+.recent .pill { color: var(--text); font-variant-numeric: tabular-nums; }
+.joinErr { color: var(--bad); margin: 0 0 12px; }
+.joinErr.ok { color: var(--ok); }
+#roomCode, #inviteCode { font-variant-numeric: tabular-nums; letter-spacing: .04em; }
+
+/* Song list tools */
+.fold { display: flex; align-items: center; gap: 6px; padding: 6px 6px 6px 0; font-weight: inherit; white-space: nowrap; }
+.fold svg { width: 18px; height: 18px; color: var(--muted); transition: transform .15s; }
+.fold[aria-expanded=false] svg { transform: rotate(-90deg); }
+.tools { margin-top: 12px; }
+.tools input, .tools select { min-width: 0; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: #24272e; color: var(--text); font: inherit; font-size: 16px; outline: none; }
+.tools input { flex: 1; width: 0; }
+.tools input:focus, .tools select:focus { border-color: var(--accent); }
+.toolRow { display: flex; gap: 8px; align-items: center; }
+.toolRow + .toolRow { margin-top: 8px; }
+.toolRow select { flex: 1; width: 0; text-overflow: ellipsis; }
+#useOrder { width: 100%; margin-top: 8px; }
+.selBar { position: sticky; top: 0; z-index: 4; display: flex; gap: 6px; align-items: center; margin: 12px -8px 0; padding: 8px; border-radius: 12px; background: #24272e; }
+.selBar .end { margin-left: auto; }
+.selBar .pill { padding: 7px 11px; }
+.selBar .pill:disabled { opacity: .4; }
+.grip { flex: none; width: 32px; height: 40px; margin: -6px 0 -6px -8px; display: grid; place-items: center; color: var(--muted); touch-action: none; cursor: grab; }
+.grip svg { width: 18px; height: 18px; }
+.track.dragging { background: #2f333c; border-radius: 10px; }
+.check { flex: none; width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--muted); display: grid; place-items: center; }
+.check svg { width: 14px; height: 14px; visibility: hidden; }
+.track.picked .check { background: var(--accent); border-color: var(--accent); }
+.track.picked .check svg { visibility: visible; }
+.track { user-select: none; -webkit-user-select: none; }
+@media (max-width: 385px) {
+  section .row { gap: 6px; }
+  .btns { gap: 6px; }
+  .btns .pill { padding: 8px 9px; font-size: 13px; }
+  .selBar { gap: 5px; }
+  .selBar .pill { padding: 7px 8px; font-size: 13px; }
+  .fold { gap: 3px; }
+}

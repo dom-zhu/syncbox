@@ -6,7 +6,7 @@
   const SKEW = Number(qs.get("debugskew")) || 0; // testing only: pretend this phone's clock is off
   const MAX_BYTES = 100 * 1024 * 1024; // per song
   const CHUNK = 20 * 1024 * 1024;      // uploaded in 20 MB pieces
-  const ROOM_CAP = 950 * 1000 * 1000;  // free storage limit for the whole room
+  const STORAGE_CAP = 950 * 1000 * 1000; // free storage limit, shared by all rooms
   const IS_IOS_DEVICE = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   // download big songs only when they're current/next (saves phone memory; iPhones have less to spare)
   const PREFETCH_MAX = (IS_IOS_DEVICE ? 15 : 30) * 1024 * 1024;
@@ -19,6 +19,7 @@
 
   let ctx = null;
   let ws = null;
+  let room = "";  // 4-digit code of the room we're in
   let myId = null;
   let myName = localStorage.getItem("name") || "";
   let state = null;
@@ -668,7 +669,7 @@
   function connect() {
     clearTimeout(reconnectTimer);
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${proto}://${location.host}/api/ws?name=${encodeURIComponent(myName)}&cid=${CID}&side=${lastSide}`);
+    ws = new WebSocket(`${proto}://${location.host}/api/ws?room=${room}&name=${encodeURIComponent(myName)}&cid=${CID}&side=${lastSide}`);
     connectedAt = lastMsgAt = performance.now();
     ws.onopen = () => {
       retry = 0;
@@ -784,25 +785,224 @@
     return Math.max(0, d ? Math.min(p, d) : p);
   };
 
+  // The song list. Its order is the play order, shared by everyone; sorting,
+  // filtering and searching only change what this phone shows.
+  const view = { sort: "order", filter: "all", q: "", selecting: false, picked: new Set() };
+  let drag = null;     // { li, id, y, timer } while a song is being dragged
+  let listSig = "";
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+  // exact once a phone has loaded the song; until then the file's own claim (never used for timing)
+  const lengthOf = (t) => t.duration || t.about || 0;
+  const SORTS = {
+    name: byName,
+    new: (a, b) => (b.added || 0) - (a.added || 0) || b.i - a.i,
+    long: (a, b) => lengthOf(b) - lengthOf(a),
+    short: (a, b) => (lengthOf(a) || Infinity) - (lengthOf(b) || Infinity) || 0, // unknown lengths last
+    big: (a, b) => (b.size || 0) - (a.size || 0),
+    by: (a, b) => (a.by || "").localeCompare(b.by || "") || byName(a, b),
+  };
+  function shownTracks() {
+    const words = view.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const list = state.tracks.map((t, i) => ({ ...t, i })).filter((t) => {
+      if (view.filter === "up" && isYT(t)) return false;
+      if (view.filter === "yt" && !isYT(t)) return false;
+      if (view.filter.startsWith("by:") && (t.by || "") !== view.filter.slice(3)) return false;
+      const text = `${t.name} ${t.by || ""} ${t.author || ""}`.toLowerCase();
+      return words.every((w) => text.includes(w));
+    });
+    return SORTS[view.sort] ? list.sort(SORTS[view.sort]) : list;
+  }
+  function renderFilter() {
+    const people = [...new Set(state.tracks.map((t) => t.by).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    if (view.filter.startsWith("by:") && !people.includes(view.filter.slice(3))) view.filter = "all";
+    const opts = [["all", "All songs"], ["up", "Uploads"], ["yt", "YouTube"], ...people.map((p) => ["by:" + p, "By " + p])];
+    const html = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+    const sel = $("#filter");
+    if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
+    sel.value = view.filter;
+  }
+  const GRIP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M5 9h14M5 15h14"/></svg>';
+  const TICK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="m5 13 5 5 9-11"/></svg>';
   function renderTracks() {
+    if (!state || drag) return; // (redrawn when the drag ends)
+    for (const id of view.picked) if (!trackById(id)) view.picked.delete(id);
+    // state arrives often (e.g. while someone slides the volume): only redraw real changes
+    const sig = JSON.stringify([state.tracks, state.current, view, [...view.picked]]);
+    if (sig === listSig) return;
+    listSig = sig;
+    const total = state.tracks.length;
+    renderFilter();
+    const list = shownTracks();
+    $("#songCount").textContent = total ? `(${total})` : "";
+    $("#noTracks").classList.toggle("hidden", !!total);
+    $("#noMatch").classList.toggle("hidden", !total || !!list.length);
+    $("#tools").classList.toggle("hidden", !total);
+    $("#selectBtn").classList.toggle("hidden", view.selecting);
+    $("#useOrder").classList.toggle("hidden", view.sort === "order" || view.filter !== "all" || !!view.q.trim() || view.selecting);
+    $("#selBar").classList.toggle("hidden", !view.selecting);
+    const n = view.picked.size;
+    $("#selSend").textContent = n ? `Send ${n}…` : "Send…";
+    $("#selSend").disabled = $("#selDel").disabled = !n;
+    $("#selAll").textContent = list.length && list.every((t) => view.picked.has(t.id)) ? "None" : "All";
+    const canDrag = !view.selecting && view.sort === "order" && view.filter === "all" && !view.q.trim() && total > 1;
     const ul = $("#tracks");
     ul.innerHTML = "";
-    $("#noTracks").classList.toggle("hidden", !!(state && state.tracks.length));
-    if (!state) return;
-    for (const t of state.tracks) {
+    for (const t of list) {
       const li = document.createElement("li");
-      li.className = "track" + (t.id === state.current ? " active" : "");
-      li.innerHTML = `<div class="meta"><div class="name">${esc(t.name)}</div>
-        <div class="muted small">${isYT(t) ? '<span class="ytBadge">YouTube</span> ' : ""}${t.duration ? fmt(t.duration) : "–:––"}${t.by ? " · added by " + esc(t.by) : ""}</div></div>
-        <button class="del" aria-label="Remove">×</button>`;
-      li.onclick = () => send({ type: "load", id: t.id });
-      li.querySelector(".del").onclick = (e) => {
-        e.stopPropagation();
-        if (confirm(`Remove "${t.name}" for everyone?`)) send({ type: "remove", id: t.id });
-      };
+      li.dataset.id = t.id;
+      li.className = "track" + (t.id === state.current ? " active" : "") + (view.picked.has(t.id) ? " picked" : "");
+      const facts = [lengthOf(t) ? fmt(lengthOf(t)) : "–:––"];
+      if (view.sort === "big" && t.size) facts.push(mb(t.size));
+      if (t.by) facts.push("added by " + esc(t.by));
+      li.innerHTML = `${view.selecting ? `<span class="check">${TICK}</span>` : canDrag ? `<span class="grip" title="Drag to rearrange">${GRIP}</span>` : ""}
+        <div class="meta"><div class="name">${esc(t.name)}</div>
+        <div class="muted small">${isYT(t) ? '<span class="ytBadge">YouTube</span> ' : ""}${facts.join(" · ")}</div></div>
+        ${view.selecting ? "" : '<button class="del" aria-label="Remove">×</button>'}`;
+      if (view.selecting) {
+        li.setAttribute("role", "checkbox");
+        li.setAttribute("aria-checked", String(view.picked.has(t.id)));
+        li.onclick = () => { if (!view.picked.delete(t.id)) view.picked.add(t.id); renderTracks(); };
+      } else {
+        li.onclick = () => send({ type: "load", id: t.id });
+        li.querySelector(".del").onclick = (e) => {
+          e.stopPropagation();
+          if (confirm(`Remove "${t.name}" from this room for everyone?`)) send({ type: "remove", id: t.id });
+        };
+        const grip = li.querySelector(".grip");
+        if (grip) { grip.onclick = (e) => e.stopPropagation(); grip.onpointerdown = (e) => startDrag(e, li); }
+      }
       ul.appendChild(li);
     }
   }
+
+  // Drag to rearrange. The other rows are moved around the dragged one, which
+  // itself stays put in the page: phones drop the touch if its element is moved.
+  function startDrag(e, li) {
+    if (drag || (e.pointerType === "mouse" && e.button !== 0)) return;
+    e.preventDefault();
+    drag = { li, id: li.dataset.id, y: e.clientY, pointer: e.pointerId };
+    li.classList.add("dragging");
+    drag.timer = setInterval(() => { // near the top/bottom of the screen: scroll
+      const edge = 90, y = drag.y;
+      const by = y < edge ? y - edge : y > innerHeight - edge ? y - (innerHeight - edge) : 0;
+      if (by) { scrollBy(0, by / 6); placeDrag(); }
+    }, 16);
+  }
+  function placeDrag() {
+    const { li, y } = drag;
+    const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+    let el;
+    while ((el = li.previousElementSibling) && y < mid(el)) li.after(el);
+    while ((el = li.nextElementSibling) && y > mid(el)) li.before(el);
+  }
+  document.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    drag.y = e.clientY;
+    placeDrag();
+  });
+  function endDrag(e) {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const { li, id, timer } = drag;
+    clearInterval(timer);
+    drag = null;
+    const next = li.nextElementSibling;
+    const before = next ? next.dataset.id : null;
+    const from = state.tracks.findIndex((t) => t.id === id);
+    if (e.type === "pointerup" && from >= 0 && (state.tracks[from + 1] || { id: null }).id !== before) {
+      const [t] = state.tracks.splice(from, 1); // show it right away; the room's answer follows
+      const at = before ? state.tracks.findIndex((x) => x.id === before) : -1;
+      state.tracks.splice(at < 0 ? state.tracks.length : at, 0, t);
+      send({ type: "move", id, before });
+    }
+    listSig = "";
+    renderTracks();
+  }
+  document.addEventListener("pointerup", endDrag);
+  document.addEventListener("pointercancel", endDrag);
+
+  $("#q").addEventListener("input", () => { view.q = $("#q").value; renderTracks(); });
+  $("#sort").onchange = () => { view.sort = $("#sort").value; renderTracks(); };
+  $("#filter").onchange = () => { view.filter = $("#filter").value; renderTracks(); };
+  $("#useOrder").onclick = () => {
+    send({ type: "reorder", ids: shownTracks().map((t) => t.id) });
+    view.sort = $("#sort").value = "order";
+    renderTracks();
+  };
+  const setSelecting = (on) => { view.selecting = on; view.picked.clear(); renderTracks(); };
+  $("#selectBtn").onclick = () => setSelecting(true);
+  $("#selDone").onclick = () => setSelecting(false);
+  $("#selAll").onclick = () => {
+    const list = shownTracks();
+    const all = list.every((t) => view.picked.has(t.id));
+    for (const t of list) all ? view.picked.delete(t.id) : view.picked.add(t.id);
+    renderTracks();
+  };
+  const songs = (n) => `${n} song${n === 1 ? "" : "s"}`;
+  $("#selDel").onclick = () => {
+    if (!confirm(`Remove ${songs(view.picked.size)} from this room for everyone?`)) return;
+    send({ type: "remove", ids: [...view.picked] });
+    setSelecting(false);
+  };
+  function foldSongs(folded) {
+    $("#songsToggle").setAttribute("aria-expanded", String(!folded));
+    $("#songsBody").classList.toggle("hidden", folded);
+    localStorage.setItem("songsFolded", folded ? "1" : "");
+  }
+  $("#songsToggle").onclick = () => foldSongs($("#songsToggle").getAttribute("aria-expanded") === "true");
+  foldSongs(!!localStorage.getItem("songsFolded"));
+
+  // Rooms this phone has been in, newest first
+  const recentRooms = () => { try { return JSON.parse(localStorage.getItem("rooms")) || []; } catch { return []; } };
+  const rememberRoom = (code) => localStorage.setItem("rooms", JSON.stringify([code, ...recentRooms().filter((c) => c !== code)].slice(0, 5)));
+  const forgetRoom = (code) => localStorage.setItem("rooms", JSON.stringify(recentRooms().filter((c) => c !== code)));
+  function renderRecent(el, codes, pick) {
+    el.classList.toggle("hidden", !codes.length);
+    el.innerHTML = "<span>Recent rooms</span>";
+    for (const c of codes) {
+      const b = document.createElement("button");
+      b.className = "pill";
+      b.textContent = c;
+      b.onclick = () => pick(c);
+      el.appendChild(b);
+    }
+  }
+  const digitsOnly = (el) => el.addEventListener("input", () => { el.value = el.value.replace(/\D/g, "").slice(0, 4); });
+
+  // Send the selected songs to another room
+  digitsOnly($("#sendCode"));
+  const sendMsg = (text, ok) => {
+    $("#sendMsg").textContent = text || "";
+    $("#sendMsg").classList.toggle("hidden", !text);
+    $("#sendMsg").classList.toggle("ok", !!ok);
+  };
+  const closeSend = () => $("#send").classList.add("hidden");
+  $("#selSend").onclick = () => {
+    $("#sendTitle").textContent = `Send ${songs(view.picked.size)} to another room`;
+    $("#sendCode").value = "";
+    sendMsg("");
+    renderRecent($("#sendRecent"), recentRooms().filter((c) => c !== room), (c) => { $("#sendCode").value = c; sendMsg(""); });
+    $("#send").classList.remove("hidden");
+  };
+  $("#sendClose").onclick = closeSend;
+  $("#sendCode").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#sendGo").click(); });
+  $("#sendGo").onclick = async () => {
+    const to = $("#sendCode").value;
+    if (to.length !== 4) return sendMsg("Type the other room's 4-digit code");
+    if (to === room) return sendMsg("That's the room you're in");
+    const btn = $("#sendGo");
+    btn.disabled = true;
+    try {
+      const r = await fetch("/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: room, to, ids: [...view.picked] }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) sendMsg(j.error || "Couldn't send them");
+      else {
+        sendMsg((j.added ? `Sent ${songs(j.added)} to room ${to}` : "Nothing to send") + (j.already ? ` (${j.already} already there)` : ""), true);
+        setSelecting(false);
+        setTimeout(closeSend, 1600);
+      }
+    } catch { sendMsg("Couldn't send them. Check your connection."); }
+    btn.disabled = false;
+  };
 
   const statusText = { lining: "Lining up…", needtap: "Needs a tap on the video", ad: "Catching up (ad?)", playing: "Playing", stuck: "Not playing!", ready: "Ready", loading: "Loading song…", error: "Couldn't load this song", muted: "No sound — needs Fix sound", idle: "Waiting for a song", joining: "Joining…" };
   function renderMembers() {
@@ -950,19 +1150,21 @@
   renderLatency();
 
   // Invite: a big QR code friends can scan, plus share (AirDrop etc.) and copy
-  const inviteUrl = location.origin + "/";
+  let inviteUrl = "";
   $("#shareBtn").onclick = () => {
+    inviteUrl = `${location.origin}/${room}`;
+    $("#inviteCode").textContent = room;
     if (!$("#qr").firstChild && window.qrcode) {
       const q = qrcode(0, "M");
       q.addData(inviteUrl);
       q.make();
       $("#qr").innerHTML = q.createSvgTag({ cellSize: 8, margin: 2, scalable: true });
     }
-    $("#inviteUrl").textContent = inviteUrl.replace(/^https?:\/\//, "").replace(/\/$/, "");
+    $("#inviteUrl").textContent = inviteUrl.replace(/^https?:\/\//, "");
     $("#inviteShare").classList.toggle("hidden", !navigator.share);
     $("#invite").classList.remove("hidden");
   };
-  $("#inviteShare").onclick = () => { navigator.share({ title: "SyncBox", text: "Join me on SyncBox", url: inviteUrl }).catch(() => {}); };
+  $("#inviteShare").onclick = () => { navigator.share({ title: "SyncBox", text: `Join me on SyncBox, room ${room}`, url: inviteUrl }).catch(() => {}); };
   $("#inviteCopy").onclick = async () => {
     try { await navigator.clipboard.writeText(inviteUrl); $("#inviteCopy").textContent = "Copied"; }
     catch { $("#inviteCopy").textContent = "Couldn't copy"; }
@@ -982,7 +1184,7 @@
     const btn = $("#ytSubmit");
     btn.disabled = true; btn.textContent = "Adding…";
     try {
-      const r = await fetch("/api/youtube", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url, by: myName }) });
+      const r = await fetch("/api/youtube", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ room, url, by: myName }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) alert(j.error || "Couldn't add that link");
       else { $("#ytUrl").value = ""; $("#ytForm").classList.add("hidden"); }
@@ -1013,17 +1215,30 @@
       xhr.send(blob);
     });
   }
+  // A song's length as its file describes it, or 0
+  function readLength(file) {
+    return new Promise((res) => {
+      const a = document.createElement("audio"), url = URL.createObjectURL(file);
+      const done = () => { clearTimeout(timer); const d = a.duration; a.removeAttribute("src"); URL.revokeObjectURL(url); res(d > 0 && isFinite(d) ? d : 0); };
+      const timer = setTimeout(done, 4000);
+      a.onloadedmetadata = a.onerror = done;
+      a.preload = "metadata";
+      a.src = url;
+    });
+  }
   $("#file").onchange = async (e) => {
     const f = e.target.files[0];
     e.target.value = "";
     if (!f) return;
     if (f.size > MAX_BYTES) { alert(`That file is ${mb(f.size)}. Songs can be up to 100 MB — try an MP3 or M4A version.`); return; }
-    if (roomUsed() + f.size > ROOM_CAP) { alert(`Not enough room storage left (${mb(ROOM_CAP - roomUsed())} free). Remove some songs first.`); return; }
+    await refreshStorage();
+    if (allUsed + f.size > STORAGE_CAP) { alert(`Not enough storage left (${mb(Math.max(0, STORAGE_CAP - allUsed))} free across all rooms). Remove some songs first.`); return; }
     const name = f.name.replace(/\.[^.]+$/, "");
     const type = f.type || "audio/mpeg";
     const id = crypto.randomUUID ? crypto.randomUUID()
       : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
     const n = Math.ceil(f.size / CHUNK);
+    const length = readLength(f);
     const bar = $("#progress");
     const setBar = (done) => {
       bar.querySelector("div").style.width = Math.round((done / f.size) * 100) + "%";
@@ -1034,7 +1249,7 @@
     try {
       for (let i = 0; i < n; i++) {
         const piece = f.slice(i * CHUNK, Math.min(f.size, (i + 1) * CHUNK));
-        const url = `/api/upload/chunk?id=${id}&i=${i}&n=${n}&size=${f.size}&type=${encodeURIComponent(type)}`;
+        const url = `/api/upload/chunk?room=${room}&id=${id}&i=${i}&n=${n}&size=${f.size}&type=${encodeURIComponent(type)}`;
         for (let attempt = 1; ; attempt++) {
           try { await putPiece(url, piece, type, (loaded) => setBar(i * CHUNK + loaded)); break; }
           catch (err) { if (err.fatal || attempt >= 3) throw err; await sleep(1500 * attempt); }
@@ -1042,7 +1257,7 @@
       }
       const r = await fetch("/api/upload/done", {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id, n, size: f.size, name, by: myName }),
+        body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "upload didn't finish");
@@ -1053,9 +1268,19 @@
     bar.classList.add("hidden");
   };
 
+  // Storage is shared by all rooms, so ask the server for the total when ours changes
+  let allUsed = 0, storageFor = -1;
+  async function refreshStorage() {
+    try { allUsed = (await (await fetch("/api/storage")).json()).used || 0; } catch {}
+    showStorage();
+  }
+  function showStorage() {
+    $("#storage").textContent = `This room: ${mb(roomUsed())} · All rooms: ${mb(Math.max(allUsed, roomUsed()))} of ${mb(STORAGE_CAP)} · songs up to 100 MB`;
+  }
   function renderStorage() {
-    const used = roomUsed();
-    $("#storage").textContent = used ? `Storage: ${mb(used)} of ${mb(ROOM_CAP)} used · songs up to 100 MB` : "Songs up to 100 MB each";
+    if (roomUsed() === storageFor) return;
+    storageFor = roomUsed();
+    refreshStorage();
   }
 
   // Keep audio + screen alive
@@ -1239,26 +1464,68 @@
     s.start(0);
   }
 
-  // Join
+  // Join. The room is in the address (/1234), so links, QR codes and reloads keep it.
+  const urlRoom = (location.pathname.match(/^\/(\d{4})$/) || [])[1] || "";
   $("#name").value = myName;
-  $("#name").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#joinBtn").click(); });
+  $("#code").value = urlRoom || recentRooms()[0] || "";
+  digitsOnly($("#code"));
+  $("#name").addEventListener("keydown", (e) => { if (e.key === "Enter") ($("#code").value.length === 4 ? $("#joinBtn").click() : $("#code").focus()); });
+  $("#code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#joinBtn").click(); });
+  renderRecent($("#recent"), recentRooms().filter((c) => c !== $("#code").value), (c) => { $("#code").value = c; $("#joinBtn").click(); });
   if (sessionStorage.getItem("rejoin") && myName) {
     sessionStorage.removeItem("rejoin");
     $("#join h1").textContent = "Almost there";
     $("#join p.muted").textContent = "One more tap to get the sound back.";
     $("#joinBtn").textContent = "Get sound back";
+    $("#newRoomBtn").classList.add("hidden");
+    $("#recent").classList.add("hidden");
   }
-  $("#joinBtn").onclick = () => {
+  const joinErr = (text) => { $("#joinErr").textContent = text; $("#joinErr").classList.toggle("hidden", !text); };
+  let entering = false;
+  async function enter(findCode) {
+    if (entering) return;
+    entering = true;
+    joinErr("");
+    $("#joinBtn").disabled = $("#newRoomBtn").disabled = true;
     myName = $("#name").value.trim().slice(0, 24) || "Guest";
     localStorage.setItem("name", myName);
-    newAudioEngine();
-    $("#join").classList.add("hidden");
-    $("#app").classList.remove("hidden");
-    $("#unlock").classList.toggle("hidden", ctx.state === "running");
-    requestWakeLock();
-    connect();
-    requestAnimationFrame(frame);
+    newAudioEngine(); // must happen inside the tap, before waiting for anything
+    try {
+      room = await findCode();
+      rememberRoom(room);
+      history.replaceState(null, "", "/" + room + location.search);
+      document.title = `SyncBox ${room}`;
+      $("#roomCode").textContent = room;
+      $("#join").classList.add("hidden");
+      $("#app").classList.remove("hidden");
+      $("#unlock").classList.toggle("hidden", ctx.state === "running");
+      requestWakeLock();
+      connect();
+      requestAnimationFrame(frame);
+    } catch (e) {
+      joinErr(e.friendly ? e.message : "Couldn't connect. Check your internet and try again.");
+    }
+    entering = false;
+    $("#joinBtn").disabled = $("#newRoomBtn").disabled = false;
+  }
+  const friendly = (text) => Object.assign(new Error(text), { friendly: true });
+  $("#joinBtn").onclick = () => {
+    const code = $("#code").value;
+    if (code.length !== 4) { joinErr("Type the room's 4-digit code, or start a new room"); $("#code").focus(); return; }
+    enter(async () => {
+      const r = await fetch("/api/room?room=" + code);
+      if (r.status === 404) { forgetRoom(code); throw friendly(`There's no room ${code}. Check the code, or start a new room.`); }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return code;
+    });
   };
+  $("#newRoomBtn").onclick = () => enter(async () => {
+    const r = await fetch("/api/rooms", { method: "POST" });
+    const j = await r.json();
+    if (!r.ok) throw friendly(j.error || "Couldn't start a room");
+    return j.code;
+  });
+  $("#leaveBtn").onclick = () => { location.href = "/" + location.search; };
 
   window.__debug = { get yt() { return yt; }, get ytLead() { return ytSeekLead; }, get ctx() { return ctx; }, get ws() { return ws; }, stopPlayer: () => stopPlayer() };
   // test hook: song position this phone is sounding at wall-clock time W (ms)

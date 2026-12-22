@@ -1,10 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import ASSETS from "./assets.js";
 
-const MAX_BYTES = 25 * 1024 * 1024; // KV value limit (old single-piece uploads)
 const CHUNK = 20 * 1024 * 1024;     // big files are stored as 20 MB pieces
 const MAX_FILE = 100 * 1024 * 1024; // per song
-const ROOM_CAP = 950 * 1000 * 1000; // free KV storage is 1 GB in total
+const STORAGE_CAP = 950 * 1000 * 1000; // all rooms together: free KV storage is 1 GB in total
+const PENDING_MS = 6 * 3600 * 1000; // unfinished uploads are cleaned up after this
 const LEAD_MS = 800;   // how far in the future a play/seek starts, so every phone gets the message first
 const LOAD_LEAD_MS = 1500; // a bit more when switching songs (phones need to decode)
 const YT_LEAD_MS = 2500;   // YouTube: phones pause, jump and load the spot first, then all press play together
@@ -13,7 +13,110 @@ const YT_LOAD_LEAD_MS = 3500;
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 
-// One shared room. Holds the song list + playback state, and relays to every connected phone.
+const directory = (env) => env.DIRECTORY.get(env.DIRECTORY.idFromName("directory"));
+
+// One per site. Hands out room codes and keeps track of every stored song: how
+// big it is and which rooms use it. A song sent to another room is not copied;
+// its file is deleted only when the last room using it removes it.
+export class Directory extends DurableObject {
+  ready() {
+    return (this.loading ||= (async () => {
+      const st = this.ctx.storage;
+      const songs = new Map();
+      for (const [k, v] of await st.list({ prefix: "song:" })) songs.set(k.slice(5), v);
+      if (!(await st.get("adopted"))) {
+        // songs from before rooms had codes all live in the "main" room
+        for (const t of await this.env.ROOM.get(this.env.ROOM.idFromName("main")).uploads()) {
+          const rec = { size: t.size || 0, chunks: t.chunks || 0, refs: ["main"], at: Date.now() };
+          songs.set(t.id, rec);
+          await st.put("song:" + t.id, rec);
+        }
+        await st.put("adopted", true);
+      }
+      this.songs = songs;
+    })().catch((e) => { this.loading = null; throw e; }));
+  }
+
+  async createRoom() {
+    for (let i = 0; i < 200; i++) {
+      const code = String(1000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 9000));
+      if (code === this.env.LEGACY_CODE || (await this.ctx.storage.get("room:" + code))) continue;
+      await this.ctx.storage.put("room:" + code, { at: Date.now() });
+      await this.env.ROOM.get(this.env.ROOM.idFromName("room-" + code)).open(code, "room-" + code);
+      return code;
+    }
+    return null;
+  }
+
+  async used() {
+    await this.ready();
+    let n = 0;
+    for (const r of this.songs.values()) n += r.size;
+    return n;
+  }
+
+  // an upload is starting: hold its space
+  async reserve(id, size, chunks) {
+    await this.ready();
+    const old = this.songs.get(id);
+    if (old && old.refs.length) return "taken";
+    if ((await this.used()) - (old ? old.size : 0) + size > STORAGE_CAP) return "full";
+    await this.put(id, { size, chunks, refs: [], at: Date.now() });
+    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+    return "ok";
+  }
+
+  // these songs are now also in this room; returns the ids whose files really exist
+  async addRefs(ids, room) {
+    await this.ready();
+    const ok = [];
+    for (const id of ids) {
+      const r = this.songs.get(id);
+      if (!r) continue;
+      if (!r.refs.includes(room)) await this.put(id, { ...r, refs: [...r.refs, room] });
+      ok.push(id);
+    }
+    return ok;
+  }
+
+  // removed from this room; delete the files nobody uses any more
+  async release(tracks, room) {
+    await this.ready();
+    for (const t of tracks) {
+      const r = this.songs.get(t.id) || { size: t.size || 0, chunks: t.chunks || 0, refs: [] };
+      const refs = r.refs.filter((x) => x !== room);
+      await this.put(t.id, { ...r, refs, at: Date.now() });
+      if (!refs.length) await this.purge(t.id);
+    }
+  }
+
+  async put(id, rec) {
+    this.songs.set(id, rec);
+    await this.ctx.storage.put("song:" + id, rec);
+  }
+
+  async purge(id) {
+    const r = this.songs.get(id);
+    try {
+      if (r.chunks) for (let k = 0; k < r.chunks; k++) await this.env.SONGS.delete(`${id}:${k}`);
+      else await this.env.SONGS.delete(id);
+    } catch (e) { // keep the record and try again later
+      if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+      return;
+    }
+    if (this.songs.get(id)?.refs.length) return;
+    this.songs.delete(id);
+    await this.ctx.storage.delete("song:" + id);
+  }
+
+  async alarm() {
+    await this.ready();
+    for (const [id, r] of [...this.songs]) if (!r.refs.length && Date.now() - r.at >= PENDING_MS) await this.purge(id);
+    if ([...this.songs.values()].some((r) => !r.refs.length)) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+  }
+}
+
+// One per room code. Holds the song list + playback state, and relays to every connected phone.
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -24,7 +127,19 @@ export class Room extends DurableObject {
     });
   }
 
+  // called when the code is handed out; a room without a code doesn't exist
+  async open(code, name) {
+    if (this.s.code === code && this.s.name === name) return;
+    this.s.code = code;
+    this.s.name = name;
+    await this.ctx.storage.put("state", this.s);
+  }
+  exists() { return !!this.s.code; }
+  uploads() { return this.s.tracks.filter((t) => t.kind !== "youtube"); }
+  tracksById(ids) { return this.s.tracks.filter((t) => ids.includes(t.id)); }
+
   async fetch(request) {
+    if (!this.s.code) return new Response("No such room", { status: 404 });
     const url = new URL(request.url);
     const name = (url.searchParams.get("name") || "").trim().slice(0, 24) || "Guest";
     // stereo side is picked once on join (to balance the room) and then stays put,
@@ -49,19 +164,20 @@ export class Room extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  storageUsed() {
-    return this.s.tracks.reduce((a, t) => a + (t.size || 0), 0);
-  }
-
-  async addTrack(track) {
-    this.s.tracks.push(track);
-    if (!this.s.current) {
-      this.s.current = track.id;
-      this.s.playing = false;
-      this.s.pausePos = 0;
-      this.s.playId++;
+  // returns how many were new to this room
+  async addTracks(tracks) {
+    const s = this.s;
+    const fresh = tracks.filter((t) => !s.tracks.some((x) => x.id === t.id)).map((t) => ({ ...t, added: Date.now() }));
+    if (!fresh.length) return 0;
+    s.tracks.push(...fresh);
+    if (!s.current) {
+      s.current = fresh[0].id;
+      s.playing = false;
+      s.pausePos = 0;
+      s.playId++;
     }
     await this.save();
+    return fresh.length;
   }
 
   async save() {
@@ -219,20 +335,33 @@ export class Room extends DurableObject {
         t.duration = Number(m.duration);
         break;
       }
-      case "remove": {
+      case "move": { // put one song just before another (or last)
         const i = s.tracks.findIndex((t) => t.id === m.id);
-        if (i < 0) return;
-        const [gone] = s.tracks.splice(i, 1);
-        if (s.current === m.id) {
-          const n = s.tracks[i] || s.tracks[i - 1] || null;
+        if (i < 0 || m.before === m.id) return;
+        const [t] = s.tracks.splice(i, 1);
+        const j = m.before ? s.tracks.findIndex((x) => x.id === m.before) : -1;
+        s.tracks.splice(j < 0 ? s.tracks.length : j, 0, t);
+        break;
+      }
+      case "reorder": { // whole new play order; songs not mentioned keep their order at the end
+        if (!Array.isArray(m.ids)) return;
+        const at = new Map(m.ids.map((id, i) => [id, i]));
+        const place = (t) => (at.has(t.id) ? at.get(t.id) : Infinity);
+        s.tracks = s.tracks.map((t, i) => [t, place(t), i])
+          .sort((a, b) => (a[1] === b[1] ? a[2] - b[2] : a[1] - b[1])).map((x) => x[0]);
+        break;
+      }
+      case "remove": {
+        const ids = new Set(Array.isArray(m.ids) ? m.ids : [m.id]);
+        const gone = s.tracks.filter((t) => ids.has(t.id));
+        if (!gone.length) return;
+        if (ids.has(s.current)) {
+          const n = s.tracks.slice(idx).find((t) => !ids.has(t.id)) || s.tracks.slice(0, idx).reverse().find((t) => !ids.has(t.id));
           this.goTo(n ? n.id : null, now, false);
         }
-        if (gone.kind !== "youtube") {
-          this.ctx.waitUntil((async () => {
-            if (gone.chunks) for (let k = 0; k < gone.chunks; k++) await this.env.SONGS.delete(`${gone.id}:${k}`).catch(() => {});
-            else await this.env.SONGS.delete(gone.id).catch(() => {});
-          })());
-        }
+        s.tracks = s.tracks.filter((t) => !ids.has(t.id));
+        const files = gone.filter((t) => t.kind !== "youtube").map(({ id, size, chunks }) => ({ id, size, chunks }));
+        if (files.length) this.ctx.waitUntil(directory(this.env).release(files, s.name).catch((e) => console.error("release", e)));
         break;
       }
       default:
@@ -251,14 +380,51 @@ export class Room extends DurableObject {
   }
 }
 
+// The room for a 4-digit code, or null. LEGACY_CODE is the code of the original
+// room, from before rooms had codes.
+async function findRoom(env, code) {
+  if (!/^\d{4}$/.test(code || "")) return null;
+  const legacy = code === env.LEGACY_CODE;
+  const name = legacy ? "main" : "room-" + code;
+  const stub = env.ROOM.get(env.ROOM.idFromName(name));
+  if (legacy) await stub.open(code, name);
+  else if (!(await stub.exists())) return null;
+  return { name, stub };
+}
+const noRoom = () => json({ error: "There's no room with that code" }, 404);
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const room = env.ROOM.get(env.ROOM.idFromName("main"));
+
+    if (url.pathname === "/api/rooms" && request.method === "POST") {
+      const code = await directory(env).createRoom();
+      return code ? json({ code }) : json({ error: "Every room code is taken" }, 507);
+    }
+    if (url.pathname === "/api/room") return (await findRoom(env, url.searchParams.get("room"))) ? json({ ok: true }) : noRoom();
+    if (url.pathname === "/api/storage") return json({ used: await directory(env).used(), cap: STORAGE_CAP });
+
+    // Put songs from one room into another as well
+    if (url.pathname === "/api/send" && request.method === "POST") {
+      let b = {};
+      try { b = await request.json(); } catch {}
+      const ids = Array.isArray(b.ids) ? b.ids.filter((x) => typeof x === "string").slice(0, 1000) : [];
+      if (b.from === b.to) return json({ error: "That's the room you're in" }, 400);
+      const [from, to] = await Promise.all([findRoom(env, b.from), findRoom(env, b.to)]);
+      if (!from || !to) return noRoom();
+      const tracks = await from.stub.tracksById(ids);
+      const files = tracks.filter((t) => t.kind !== "youtube").map((t) => t.id);
+      const ok = new Set(files.length ? await directory(env).addRefs(files, to.name) : []);
+      const list = tracks.filter((t) => t.kind === "youtube" || ok.has(t.id));
+      if (!list.length) return json({ error: "Those songs aren't in this room any more" }, 400);
+      const added = await to.stub.addTracks(list);
+      return json({ added, already: list.length - added });
+    }
 
     if (url.pathname === "/api/ws") {
       if (request.headers.get("Upgrade") !== "websocket") return new Response("Expected WebSocket", { status: 426 });
-      return room.fetch(request);
+      const room = await findRoom(env, url.searchParams.get("room"));
+      return room ? room.stub.fetch(request) : noRoom();
     }
 
     // Big files: the phone sends 20 MB pieces, then says "done".
@@ -272,8 +438,12 @@ export default {
         return json({ error: "Bad upload" }, 400);
       if (!(size > 0 && size <= MAX_FILE)) return json({ error: "Songs can be up to 100 MB" }, 413);
       if (!(len > 0 && len <= CHUNK)) return json({ error: "Bad upload piece" }, 400);
-      if (i === 0 && (await room.storageUsed()) + size > ROOM_CAP)
-        return json({ error: "The room's storage is full (1 GB free limit). Remove some songs first." }, 507);
+      if (i === 0) {
+        if (!(await findRoom(env, url.searchParams.get("room")))) return noRoom();
+        const r = await directory(env).reserve(id, size, n);
+        if (r === "full") return json({ error: "Storage is full (950 MB, shared by all rooms). Remove some songs first." }, 507);
+        if (r !== "ok") return json({ error: "Bad upload" }, 400);
+      }
       const type = (url.searchParams.get("type") || "audio/mpeg").slice(0, 100);
       await env.SONGS.put(`${id}:${i}`, request.body, { metadata: { type, n, size } });
       return json({ ok: true });
@@ -284,30 +454,18 @@ export default {
       const id = String(b.id || "");
       const n = Number(b.n), size = Number(b.size);
       if (!/^[0-9a-f-]{36}$/.test(id) || !(n >= 1) || !(size > 0 && size <= MAX_FILE)) return json({ error: "Bad upload" }, 400);
+      const room = await findRoom(env, b.room);
+      if (!room) return noRoom();
       const last = await env.SONGS.getWithMetadata(`${id}:${n - 1}`, { type: "stream" });
       if (!last.value) return json({ error: "Upload didn't finish — try again" }, 400);
       last.value.cancel().catch(() => {});
-      await room.addTrack({
-        id, chunks: n, size, duration: 0,
+      if (!(await directory(env).addRefs([id], room.name)).length) return json({ error: "Upload took too long — try again" }, 400);
+      await room.stub.addTracks([{
+        id, chunks: n, size, duration: 0, about: Number(b.about) > 0 ? Number(b.about) : 0,
         name: String(b.name || "Untitled").slice(0, 120),
         by: String(b.by || "").slice(0, 24),
         type: (last.metadata && last.metadata.type) || "audio/mpeg",
-      });
-      return json({ id });
-    }
-
-    if (url.pathname === "/api/upload" && request.method === "POST") {
-      const len = Number(request.headers.get("content-length") || 0);
-      if (len > MAX_BYTES) return json({ error: "File is over 25 MB" }, 413);
-      const buf = await request.arrayBuffer();
-      if (!buf.byteLength) return json({ error: "Empty file" }, 400);
-      if (buf.byteLength > MAX_BYTES) return json({ error: "File is over 25 MB" }, 413);
-      const id = crypto.randomUUID();
-      const type = (request.headers.get("content-type") || "audio/mpeg").slice(0, 100);
-      const name = (url.searchParams.get("name") || "Untitled").slice(0, 120);
-      const by = (url.searchParams.get("by") || "").slice(0, 24);
-      await env.SONGS.put(id, buf, { metadata: { type, name } });
-      await room.addTrack({ id, name, by, size: buf.byteLength, type, duration: 0 });
+      }]);
       return json({ id });
     }
 
@@ -316,6 +474,8 @@ export default {
       try { body = await request.json(); } catch {}
       const videoId = parseYouTubeId(String(body.url || ""));
       if (!videoId) return json({ error: "That doesn't look like a YouTube link" }, 400);
+      const room = await findRoom(env, body.room);
+      if (!room) return noRoom();
       let name = "YouTube video";
       let author = "";
       try {
@@ -325,7 +485,7 @@ export default {
         if (r.ok) { const o = await r.json(); name = String(o.title || name).slice(0, 120); author = String(o.author_name || "").slice(0, 60); }
       } catch {}
       const by = String(body.by || "").slice(0, 24);
-      await room.addTrack({ id: "yt-" + crypto.randomUUID().slice(0, 12), kind: "youtube", videoId, name, author, by, duration: 0 });
+      await room.stub.addTracks([{ id: "yt-" + crypto.randomUUID().slice(0, 12), kind: "youtube", videoId, name, author, by, duration: 0 }]);
       return json({ ok: true });
     }
 
@@ -365,7 +525,7 @@ export default {
       });
     }
 
-    const a = ASSETS[url.pathname] || (url.pathname === "/index.html" ? ASSETS["/"] : null);
+    const a = ASSETS[url.pathname] || (/^\/(index\.html|\d{4})$/.test(url.pathname) ? ASSETS["/"] : null);
     if (a && request.method === "GET") {
       return new Response(a.body, { headers: { "content-type": a.type, "cache-control": "no-cache" } });
     }

@@ -3,7 +3,9 @@ import ASSETS from "./assets.js";
 
 const CHUNK = 20 * 1024 * 1024;     // big files are stored as 20 MB pieces
 const MAX_FILE = 100 * 1024 * 1024; // per song
-const STORAGE_CAP = 950 * 1000 * 1000; // all rooms together: free KV storage is 1 GB in total
+// R2 is free up to 10 GB stored and 1 million writes a month, and charges for more, so stay below both.
+const STORAGE_CAP = 9 * 1000 * 1000 * 1000; // all rooms together
+const WRITES_PER_DAY = 30000; // pieces uploaded
 const PENDING_MS = 6 * 3600 * 1000; // unfinished uploads are cleaned up after this
 const LEAD_MS = 800;   // how far in the future a play/seek starts, so every phone gets the message first
 const LOAD_LEAD_MS = 1500; // a bit more when switching songs (phones need to decode)
@@ -59,10 +61,24 @@ export class Directory extends DurableObject {
   async reserve(id, size, chunks) {
     await this.ready();
     const old = this.songs.get(id);
-    if (old && old.refs.length) return "taken";
-    if ((await this.used()) - (old ? old.size : 0) + size > STORAGE_CAP) return "full";
+    if (old) return !old.refs.length && old.size === size && old.chunks === chunks ? "ok" : "taken"; // sending the first piece again
+    if ((await this.used()) + size > STORAGE_CAP) return "full";
     await this.put(id, { size, chunks, refs: [], at: Date.now() });
     if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+    return "ok";
+  }
+
+  // may this piece be stored? Only as part of an upload that has its space held, and at most WRITES_PER_DAY
+  async mayStore(id, size, chunks) {
+    await this.ready();
+    const r = this.songs.get(id);
+    if (!r || r.refs.length || r.size !== size || r.chunks !== chunks) return "bad";
+    const day = Math.floor(Date.now() / 864e5);
+    this.writes ||= (await this.ctx.storage.get("writes")) || { day, n: 0 };
+    if (this.writes.day !== day) this.writes = { day, n: 0 };
+    if (this.writes.n >= WRITES_PER_DAY) return "busy";
+    this.writes.n++;
+    await this.ctx.storage.put("writes", this.writes);
     return "ok";
   }
 
@@ -98,8 +114,8 @@ export class Directory extends DurableObject {
   async purge(id) {
     const r = this.songs.get(id);
     try {
-      if (r.chunks) for (let k = 0; k < r.chunks; k++) await this.env.SONGS.delete(`${id}:${k}`);
-      else await this.env.SONGS.delete(id);
+      const keys = r.chunks ? Array.from({ length: r.chunks }, (_, k) => `${id}:${k}`) : [id];
+      await this.env.FILES.delete(keys);
     } catch (e) { // keep the record and try again later
       if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
       return;
@@ -391,6 +407,11 @@ async function findRoom(env, code) {
   else if (!(await stub.exists())) return null;
   return { name, stub };
 }
+// a stored file or piece, or null
+async function stored(env, key) {
+  const o = await env.FILES.get(key);
+  if (o) return { body: o.body, type: o.httpMetadata?.contentType, full: o.size === CHUNK };
+}
 const noRoom = () => json({ error: "There's no room with that code" }, 404);
 
 export default {
@@ -434,18 +455,21 @@ export default {
       const n = Number(url.searchParams.get("n"));
       const size = Number(url.searchParams.get("size"));
       const len = Number(request.headers.get("content-length") || 0);
-      if (!/^[0-9a-f-]{36}$/.test(id) || !(n >= 1 && n <= Math.ceil(MAX_FILE / CHUNK)) || !(i >= 0 && i < n) || !Number.isInteger(i))
+      if (!/^[0-9a-f-]{36}$/.test(id) || !Number.isInteger(size) || !Number.isInteger(i) || !(i >= 0 && i < n))
         return json({ error: "Bad upload" }, 400);
       if (!(size > 0 && size <= MAX_FILE)) return json({ error: "Songs can be up to 100 MB" }, 413);
-      if (!(len > 0 && len <= CHUNK)) return json({ error: "Bad upload piece" }, 400);
+      if (n !== Math.ceil(size / CHUNK) || len !== (i < n - 1 ? CHUNK : size - i * CHUNK)) return json({ error: "Bad upload piece" }, 400);
       if (i === 0) {
         if (!(await findRoom(env, url.searchParams.get("room")))) return noRoom();
         const r = await directory(env).reserve(id, size, n);
-        if (r === "full") return json({ error: "Storage is full (950 MB, shared by all rooms). Remove some songs first." }, 507);
+        if (r === "full") return json({ error: "Storage is full (9 GB, shared by all rooms). Remove some songs first." }, 507);
         if (r !== "ok") return json({ error: "Bad upload" }, 400);
       }
+      const may = await directory(env).mayStore(id, size, n);
+      if (may === "busy") return json({ error: "Too many uploads today. Try again tomorrow." }, 429);
+      if (may !== "ok") return json({ error: "Bad upload" }, 400);
       const type = (url.searchParams.get("type") || "audio/mpeg").slice(0, 100);
-      await env.SONGS.put(`${id}:${i}`, request.body, { metadata: { type, n, size } });
+      await env.FILES.put(`${id}:${i}`, request.body, { httpMetadata: { contentType: type } });
       return json({ ok: true });
     }
     if (url.pathname === "/api/upload/done" && request.method === "POST") {
@@ -456,15 +480,15 @@ export default {
       if (!/^[0-9a-f-]{36}$/.test(id) || !(n >= 1) || !(size > 0 && size <= MAX_FILE)) return json({ error: "Bad upload" }, 400);
       const room = await findRoom(env, b.room);
       if (!room) return noRoom();
-      const last = await env.SONGS.getWithMetadata(`${id}:${n - 1}`, { type: "stream" });
-      if (!last.value) return json({ error: "Upload didn't finish — try again" }, 400);
-      last.value.cancel().catch(() => {});
+      if (n !== Math.ceil(size / CHUNK)) return json({ error: "Bad upload" }, 400);
+      const pieces = await Promise.all(Array.from({ length: n }, (_, k) => env.FILES.head(`${id}:${k}`)));
+      if (pieces.some((p) => !p)) return json({ error: "Upload didn't finish — try again" }, 400);
       if (!(await directory(env).addRefs([id], room.name)).length) return json({ error: "Upload took too long — try again" }, 400);
       await room.stub.addTracks([{
         id, chunks: n, size, duration: 0, about: Number(b.about) > 0 ? Number(b.about) : 0,
         name: String(b.name || "Untitled").slice(0, 120),
         by: String(b.by || "").slice(0, 24),
-        type: (last.metadata && last.metadata.type) || "audio/mpeg",
+        type: pieces[0].httpMetadata?.contentType || "audio/mpeg",
       }]);
       return json({ id });
     }
@@ -492,37 +516,24 @@ export default {
     const song = url.pathname.match(/^\/api\/song\/([0-9a-f-]{36})$/);
     if (song) {
       const id = song[1];
-      // stored in pieces? stream them back-to-back as one file
-      const first = await env.SONGS.getWithMetadata(`${id}:0`, { type: "stream" });
-      if (first.value) {
-        const meta = first.metadata || {};
-        const n = meta.n || 1;
+      const type = (f) => ({ "content-type": f.type || "audio/mpeg", "cache-control": "public, max-age=31536000, immutable" });
+      // stored in pieces? stream them back-to-back as one file; every piece but the last is full
+      const first = await stored(env, `${id}:0`);
+      if (first) {
         const { readable, writable } = new TransformStream();
         ctx.waitUntil((async () => {
           try {
-            await first.value.pipeTo(writable, { preventClose: true });
-            for (let i = 1; i < n; i++) {
-              const v = await env.SONGS.get(`${id}:${i}`, { type: "stream" });
-              if (!v) throw new Error("missing piece " + i);
-              await v.pipeTo(writable, { preventClose: true });
-            }
+            for (let i = 0, f = first; f; f = f.full && (await stored(env, `${id}:${++i}`))) await f.body.pipeTo(writable, { preventClose: true });
             await writable.close();
           } catch (e) {
             await writable.abort(e).catch(() => {});
           }
         })());
-        const headers = { "content-type": meta.type || "audio/mpeg", "cache-control": "public, max-age=31536000, immutable" };
-        if (meta.size) headers["content-length"] = String(meta.size);
-        return new Response(readable, { headers });
+        return new Response(readable, { headers: type(first) });
       }
-      const r = await env.SONGS.getWithMetadata(id, { type: "stream" });
-      if (!r.value) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
-      return new Response(r.value, {
-        headers: {
-          "content-type": r.metadata?.type || "audio/mpeg",
-          "cache-control": "public, max-age=31536000, immutable",
-        },
-      });
+      const whole = await stored(env, id); // the first songs were stored whole
+      if (!whole) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+      return new Response(whole.body, { headers: type(whole) });
     }
 
     const a = ASSETS[url.pathname] || (/^\/(index\.html|\d{4})$/.test(url.pathname) ? ASSETS["/"] : null);

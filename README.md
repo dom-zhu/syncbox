@@ -2,7 +2,7 @@
 
 Play music on everyone's phone at the same moment. Start a room, share its 4-digit code (or the QR code), and everyone who joins hears the same thing. Anyone in the room can upload songs, add YouTube links, play, pause, seek, skip, and change the master volume.
 
-Runs entirely on Cloudflare's free tier: one Worker, a Durable Object per room, one more that keeps track of codes and storage, and Workers KV (song files).
+Runs within Cloudflare's free allowances: one Worker, a Durable Object per room, one more that keeps track of codes and storage, and R2 (song files).
 
 ## Features
 
@@ -14,13 +14,12 @@ Runs entirely on Cloudflare's free tier: one Worker, a Durable Object per room, 
 - **Screen-off playback**: the next song is queued on the audio clock in advance, so it starts on time even when a phone is locked (iOS 17.5+).
 - **Self-healing**: reconnects dead connections, restarts stalled audio, and a "Fix sound" button rebuilds the audio engine (with a chime so you can hear it works).
 - **YouTube links** via YouTube's official embedded player: each phone lines up silently while paused, then starts at the same moment, learns its own start delay, and locks in (no mid-song jumping). Ads are not blocked.
-- **Big uploads**: songs up to 100 MB, stored as 20 MB pieces in KV.
+- **Big uploads**: songs up to 100 MB, sent and stored as 20 MB pieces.
 - **Master volume** shared by every phone, plus a per-phone delay fix for Bluetooth speakers.
 
 ## Free-tier limits to know
 
-- KV storage is **1 GB per Cloudflare account**, shared with any other KV namespaces you have. The app caps all rooms together at `STORAGE_CAP` (in `src/index.js` and `public/app.js`).
-- KV allows 1,000 writes per day per account (each 20 MB piece of an upload is one write).
+- R2 is free up to **10 GB stored** and 1 million writes a month, but unlike the other free limits it charges for more instead of stopping. So the app stops first: all rooms together can store 9 GB (`STORAGE_CAP` in `src/index.js` and `public/app.js`) and upload 30,000 pieces a day (`WRITES_PER_DAY`), and a piece is only accepted if it belongs to an upload whose size was counted.
 
 ## Project layout
 
@@ -29,7 +28,7 @@ public/          the page: index.html, style.css, app.js (sync logic and UI),
                  longplay.js (long songs), qrcode.js (QR library, MIT)
 src/index.js     Worker: API routes, the Room and Directory Durable Objects, song storage
 build.mjs        bundles public/* into src/assets.js (served by the Worker)
-wrangler.toml    Cloudflare config (Durable Object + KV bindings)
+wrangler.toml    Cloudflare config (Durable Object + R2 bindings)
 ```
 
 ## Run and deploy
@@ -40,8 +39,8 @@ npm run dev       # local, at http://localhost:8787
 npm run deploy    # builds, then deploys with wrangler
 ```
 
-To deploy to your own account, create a KV namespace (`npx wrangler kv namespace create SONGS`) and put its id in `wrangler.toml`.
+To deploy to your own account, turn on R2 in the Cloudflare dashboard, create a bucket (`npx wrangler r2 bucket create <name> --location <region near you>`) and put its name in `wrangler.toml`.
 
 If you deployed SyncBox before it had room codes, set a `LEGACY_CODE` variable (four digits) on the Worker: it becomes the code of the original room, with its songs.
 
-For testing sync locally, `?debugskew=<ms>` pretends a phone's clock is off by that much.
+`node test/storage.js` checks uploads and the storage limits against the local server. `?debugskew=<ms>` pretends a phone's clock is off by that much.

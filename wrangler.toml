@@ -22,6 +22,6 @@ new_sqlite_classes = ["Room"]
 tag = "v2"
 new_sqlite_classes = ["Directory"]
 
-[[kv_namespaces]]
-binding = "SONGS"
-id = "a407e9dfde47468ea751f53c3dd6a895"
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "syncbox-songs-oc"

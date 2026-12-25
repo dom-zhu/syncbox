@@ -6,7 +6,7 @@
   const SKEW = Number(qs.get("debugskew")) || 0; // testing only: pretend this phone's clock is off
   const MAX_BYTES = 100 * 1024 * 1024; // per song
   const CHUNK = 20 * 1024 * 1024;      // uploaded in 20 MB pieces
-  const STORAGE_CAP = 950 * 1000 * 1000; // free storage limit, shared by all rooms
+  const STORAGE_CAP = 9 * 1000 * 1000 * 1000; // storage limit, shared by all rooms
   const IS_IOS_DEVICE = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   // download big songs only when they're current/next (saves phone memory; iPhones have less to spare)
   const PREFETCH_MAX = (IS_IOS_DEVICE ? 15 : 30) * 1024 * 1024;
@@ -1196,7 +1196,7 @@
 
   // Upload (big files go up in 20 MB pieces)
   const roomUsed = () => (state ? state.tracks.reduce((a, t) => a + (t.size || 0), 0) : 0);
-  const mb = (b) => (b / 1e6 >= 100 ? Math.round(b / 1e6) : (b / 1e6).toFixed(1)) + " MB";
+  const mb = (b) => b >= 1e9 ? (b / 1e9).toFixed(1).replace(".0", "") + " GB" : (b / 1e6 >= 100 ? Math.round(b / 1e6) : (b / 1e6).toFixed(1)) + " MB";
   function putPiece(url, blob, type, onProgress) {
     return new Promise((res, rej) => {
       const xhr = new XMLHttpRequest();

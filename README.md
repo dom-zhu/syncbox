@@ -26,7 +26,7 @@ Set a password as a secret on the Worker, and never in this repo:
 npx wrangler secret put ADMIN_PASSWORD
 ```
 
-Without it the admin page is off. Wrong passwords are limited to 8 an hour per connection and 40 an hour in total, but pick a long one anyway. Signing in lasts 30 days; changing the password signs everyone out.
+Without it the admin page is off. Wrong passwords are limited to 5 per connection and 10 in total every 15 minutes, but pick a long one anyway. Signing in lasts 30 days; changing the password signs everyone out.
 
 Closing a room sends everyone out, deletes the songs no other room uses, and frees its code. Someone removed from a room can come back with the code.
 

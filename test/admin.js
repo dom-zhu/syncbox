@@ -1,7 +1,7 @@
 // the admin page's requests: sign-in, limits on wrong passwords, and closing rooms / removing people / managing songs
 // usage: start the local server with a password ("npx wrangler dev --var ADMIN_PASSWORD:test-password"), then: node test/admin.js [address] [password]
 // Use the local server for the last part: the limit per connection only shows if your address stays the same.
-// It uses up the wrong tries for the hour, so sign in to the page first if you want to use it as well.
+// It uses up the wrong tries for 15 minutes, so sign in to the page first if you want to use it as well.
 const B = process.argv[2] || "http://localhost:8787", PW = process.argv[3] || "test-password", crypto = require("crypto");
 let bad = 0, jar = "";
 const ok = (c, label, x = "") => { if (!c) bad++; console.log(c ? "PASS" : "FAIL", label, x); };
@@ -89,7 +89,7 @@ const join = (room, name) => new Promise((done, fail) => {
   // the limit on wrong passwords, then signing out
   let codes = [];
   for (let i = 0; i < 12; i++) codes.push((await admin("login", { password: "guess" + i })).status);
-  ok(codes.filter((x) => x === 401).length <= 8 && codes.at(-1) === 429, "too many wrong passwords: locked", codes.join());
+  ok(codes.filter((x) => x === 401).length <= 5 && codes.at(-1) === 429, "too many wrong passwords: locked", codes.join());
   ok((await admin("login", { password: PW })).status === 429, "even the right one has to wait then");
   ok((await look()).status === 200, "but whoever is signed in stays signed in");
   const old = jar;

@@ -8,8 +8,9 @@ const STORAGE_CAP = 9 * 1000 * 1000 * 1000; // all rooms together
 const WRITES_PER_DAY = 30000; // pieces uploaded
 const PENDING_MS = 6 * 3600 * 1000; // unfinished uploads are cleaned up after this
 const ADMIN_DAYS = 30;       // how long an admin stays signed in
-const TRIES_PER_HOUR = 40;   // wrong admin passwords, from everyone together
-const TRIES_PER_IP = 8;      // and from one connection
+const TRY_MS = 15 * 60 * 1000; // wrong admin passwords are counted over this long:
+const TRIES = 10;            // from everyone together
+const TRIES_PER_IP = 5;      // and from one connection
 const LEAD_MS = 800;   // how far in the future a play/seek starts, so every phone gets the message first
 const LOAD_LEAD_MS = 1500; // a bit more when switching songs (phones need to decode)
 const YT_LEAD_MS = 2500;   // YouTube: phones pause, jump and load the spot first, then all press play together
@@ -152,11 +153,11 @@ export class Directory extends DurableObject {
   // connection, so the password can't be found by trying lots of them.
   async adminLogin(password, ip) {
     if (!this.env.ADMIN_PASSWORD) return { off: true };
-    const hour = Math.floor(Date.now() / 36e5);
-    this.tries ||= (await this.ctx.storage.get("tries")) || { hour, n: 0, ips: {} };
-    if (this.tries.hour !== hour) this.tries = { hour, n: 0, ips: {} };
+    const slot = Math.floor(Date.now() / TRY_MS);
+    this.tries ||= (await this.ctx.storage.get("tries")) || { slot, n: 0, ips: {} };
+    if (this.tries.slot !== slot) this.tries = { slot, n: 0, ips: {} };
     const t = this.tries;
-    if (t.n >= TRIES_PER_HOUR || (t.ips[ip] || 0) >= TRIES_PER_IP) return { wait: Math.ceil(((hour + 1) * 36e5 - Date.now()) / 6e4) };
+    if (t.n >= TRIES || (t.ips[ip] || 0) >= TRIES_PER_IP) return { wait: Math.ceil(((slot + 1) * TRY_MS - Date.now()) / 6e4) };
     t.n++; // counted before checking, so tries sent at the same moment all count
     t.ips[ip] = (t.ips[ip] || 0) + 1;
     await this.ctx.storage.put("tries", t);

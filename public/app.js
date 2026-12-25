@@ -671,7 +671,9 @@
     const proto = location.protocol === "https:" ? "wss" : "ws";
     ws = new WebSocket(`${proto}://${location.host}/api/ws?room=${room}&name=${encodeURIComponent(myName)}&cid=${CID}&side=${lastSide}`);
     connectedAt = lastMsgAt = performance.now();
+    let opened = false;
     ws.onopen = () => {
+      opened = true;
       retry = 0;
       $("#conn").textContent = "Connected";
       send({ type: "hello" });
@@ -685,17 +687,34 @@
       try { m = JSON.parse(ev.data); } catch { return; }
       if (m.type === "pong") onPong(m);
       else if (m.type === "welcome") { myId = m.you; members = m.members || []; rememberSide(); applyState(m.state); renderMembers(); applyRouting(); renderStereo(); }
+      else if (m.type === "closed" || m.type === "kicked") sentAway(m.type);
       else if (m.type === "state") applyState(m.state);
       else if (m.type === "members") { members = m.members || []; rememberSide(); renderMembers(); applyRouting(); renderStereo(); }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      if (ev.code === 4003 || ev.code === 4004) { sentAway(ev.code === 4004 ? "closed" : "kicked"); return; }
       $("#conn").textContent = "Reconnecting…";
       clearTimeout(pingTimer);
+      // can't get in at all: was the room closed while this phone was away?
+      if (!opened) fetch("/api/room?room=" + room).then((r) => { if (r.status === 404) sentAway("closed"); }).catch(() => {});
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, Math.min(4000, 300 * 2 ** retry++));
     };
   }
+  // the room was closed, or this phone was removed from it: back to the start page, which says why
+  let leaving = false;
+  function sentAway(why) {
+    if (leaving) return;
+    leaving = true;
+    clearTimeout(reconnectTimer);
+    clearTimeout(pingTimer);
+    if (ws) ws.onclose = ws.onmessage = null;
+    if (why === "closed") forgetRoom(room);
+    sessionStorage.setItem("away", JSON.stringify([why, room]));
+    location.href = "/" + location.search;
+  }
   function reconnectNow() {
+    if (leaving) return;
     if (ws) {
       ws.onclose = ws.onmessage = ws.onopen = null;
       try { ws.close(); } catch {}
@@ -1481,6 +1500,11 @@
     $("#recent").classList.add("hidden");
   }
   const joinErr = (text) => { $("#joinErr").textContent = text; $("#joinErr").classList.toggle("hidden", !text); };
+  try {
+    const [why, code] = JSON.parse(sessionStorage.getItem("away"));
+    sessionStorage.removeItem("away");
+    joinErr(why === "closed" ? `Room ${code} has been closed.` : `You were removed from room ${code}.`);
+  } catch {}
   let entering = false;
   async function enter(findCode) {
     if (entering) return;

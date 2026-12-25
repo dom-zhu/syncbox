@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101114">
+<meta name="robots" content="noindex">
+<title>SyncBox admin</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+<div id="login" class="overlay hidden">
+  <form id="loginForm" class="card">
+    <h1>SyncBox admin</h1>
+    <input type="text" name="username" value="admin" autocomplete="username" hidden>
+    <input id="password" type="password" placeholder="Admin password" aria-label="Admin password" autocomplete="current-password" enterkeyhint="go" required>
+    <p id="loginErr" class="joinErr small hidden" role="alert"></p>
+    <button id="loginBtn" class="primary">Sign in</button>
+  </form>
+</div>
+
+<main id="app" class="hidden">
+  <header>
+    <div>
+      <h1 class="brand">SyncBox admin</h1>
+      <div id="fresh" class="muted small" role="status"></div>
+    </div>
+    <div class="btns">
+      <button id="refresh" class="pill">Refresh</button>
+      <button id="logout" class="pill">Sign out</button>
+    </div>
+  </header>
+
+  <section class="storage">
+    <div class="row"><span>Storage</span><span id="storageText" class="muted small"></span></div>
+    <div class="bar"><div id="storageBar"></div></div>
+  </section>
+
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-rooms" data-tab="rooms" aria-controls="panel">Rooms <span></span></button>
+    <button role="tab" id="tab-people" data-tab="people" aria-controls="panel">People <span></span></button>
+    <button role="tab" id="tab-songs" data-tab="songs" aria-controls="panel">Songs <span></span></button>
+  </div>
+
+  <section id="panel" role="tabpanel">
+    <div class="tools">
+      <input id="q" type="search" autocomplete="off" enterkeyhint="search">
+      <select id="filter" aria-label="Show"></select>
+      <select id="sort" aria-label="Sort by"></select>
+    </div>
+    <div id="bulk" class="bulk">
+      <label class="all"><input id="all" type="checkbox"> <span id="count"></span></label>
+      <div id="actions" class="actions"></div>
+    </div>
+    <ul id="list" class="rows"></ul>
+    <p id="empty" class="muted empty hidden"></p>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden" role="status"></div>
+
+<dialog id="ask">
+  <form method="dialog">
+    <h2 id="askTitle"></h2>
+    <p id="askText" class="muted"></p>
+    <select id="askRoom" class="hidden" aria-label="Room"></select>
+    <div class="askBtns">
+      <button value="no" class="pill" formnovalidate>Cancel</button>
+      <button id="askYes" value="yes" class="pill accent"></button>
+    </div>
+  </form>
+</dialog>
+<script src="/admin.js"></script>
+</body>
+</html>

@@ -211,7 +211,7 @@ export class Directory extends DurableObject {
   }
 }
 
-const emptyRoom = () => ({ tracks: [], current: null, playing: false, startAt: 0, pausePos: 0, playId: 0, v: 0 });
+const emptyRoom = () => ({ tracks: [], current: null, playing: false, startAt: 0, pausePos: 0, playId: 0, repeat: "off", v: 0 });
 
 // One per room code. Holds the song list + playback state, and relays to every connected phone.
 export class Room extends DurableObject {
@@ -219,6 +219,7 @@ export class Room extends DurableObject {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.s = (await ctx.storage.get("state")) || emptyRoom();
+      if (!["off", "all", "one"].includes(this.s.repeat)) this.s.repeat = "off";
       this.seen = (await ctx.storage.get("seen")) || 0; // when someone last joined
     });
   }
@@ -455,30 +456,52 @@ export class Room extends DurableObject {
         break;
       }
       case "next": {
-        const n = s.tracks[idx + 1];
+        if (!s.tracks.length) return;
+        let ni = idx + 1;
+        if (ni >= s.tracks.length && (s.repeat === "all" || s.repeat === "one")) ni = 0;
+        const n = s.tracks[ni];
         if (!n) return;
         this.goTo(n.id, now, s.playing);
         break;
       }
       case "prev": {
-        if (this.pos(now) > 3 || idx <= 0) {
+        if (this.pos(now) > 3) {
           if (s.playing) s.startAt = now + this.lead(); else s.pausePos = 0;
           s.playId++;
-        } else {
+        } else if (idx > 0) {
           this.goTo(s.tracks[idx - 1].id, now, s.playing);
+        } else if (s.repeat !== "off" && s.tracks.length > 1) {
+          this.goTo(s.tracks[s.tracks.length - 1].id, now, s.playing);
+        } else {
+          if (s.playing) s.startAt = now + this.lead(); else s.pausePos = 0;
+          s.playId++;
         }
         break;
       }
       case "ended": {
         if (m.playId !== s.playId || !s.playing) return; // only the first phone to report counts
-        const n = s.tracks[idx + 1];
         const cur = s.tracks[idx];
+        const mode = s.repeat === "all" || s.repeat === "one" ? s.repeat : "off";
+        if (mode === "one" && cur) {
+          this.goTo(cur.id, now, true);
+          // repeat-one: next start is exactly when this play ended
+          if (cur.duration && cur.kind !== "youtube") s.startAt = s.startAt0 + cur.duration * 1000;
+          break;
+        }
+        let ni = idx + 1;
+        if (ni >= s.tracks.length) ni = mode === "all" ? 0 : -1;
+        const n = ni >= 0 ? s.tracks[ni] : null;
         if (n) {
           this.goTo(n.id, now, true);
           // next song starts exactly when this one ended, so phones that queued it
           // in advance (e.g. with the screen locked) are already right
           if (cur && cur.duration && n.kind !== "youtube" && cur.kind !== "youtube") s.startAt = s.startAt0 + cur.duration * 1000;
         } else { s.playing = false; s.pausePos = 0; s.playId++; }
+        break;
+      }
+      case "repeat": {
+        if (!["off", "all", "one"].includes(m.mode)) return;
+        s.repeat = m.mode;
         break;
       }
       case "volume": {

@@ -10,6 +10,7 @@ Runs within Cloudflare's free allowances: one Worker, a Durable Object per room,
 - **Send songs between rooms**: rooms share the stored file, so it's instant and uses no extra storage. The file is deleted when the last room using it removes it.
 - **Song list**: drag to rearrange the play order, sort, filter, search, select several, and collapse. Sorting and filtering only affect your own screen unless you make it the play order.
 - **Tight sync for uploaded songs** (~1 ms between phones): each phone measures its clock against the room's, and schedules playback on its own audio clock, compensating for speaker latency. It keeps checking and re-locks if it drifts more than 20 ms.
+- **Repeat**: a room-wide toggle cycles off → repeat all → repeat one; the next song is pre-queued on each phone for seamless wrap-around and repeat-one playback.
 - **Stereo split**: some phones play the left channel, some the right. Each phone shows which side of the room it belongs on.
 - **Screen-off playback**: the next song is queued on the audio clock in advance, so it starts on time even when a phone is locked (iOS 17.5+).
 - **Self-healing**: reconnects dead connections, restarts stalled audio, and a "Fix sound" button rebuilds the audio engine (with a chime so you can hear it works).

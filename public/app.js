@@ -177,6 +177,15 @@
     const m = me();
     if (m && m.side) { lastSide = m.side; sessionStorage.setItem("side", m.side); }
   }
+  const repeatMode = () => (state && (state.repeat === "all" || state.repeat === "one")) ? state.repeat : "off";
+  function nextTrackId(idx) {
+    if (!state || !state.tracks || !state.tracks.length) return null;
+    const mode = repeatMode();
+    if (mode === "one" && idx >= 0) return state.tracks[idx].id;
+    if (idx + 1 < state.tracks.length) return state.tracks[idx + 1].id;
+    if (mode === "all") return state.tracks[0].id;
+    return null;
+  }
   function effectiveSide() {
     if (!state || !state.stereo || members.length < 2) return "full";
     const m = me();
@@ -204,7 +213,7 @@
   function schedulePreNext() {
     if (!ctx || !state || !state.playing || ctx.state !== "running" || !clock.ready || isYT(curTrack())) { cancelPreNext(); return; }
     const ids = state.tracks.map((t) => t.id);
-    const nextId = ids[ids.indexOf(state.current) + 1];
+    const nextId = nextTrackId(ids.indexOf(state.current));
     const d = curDuration();
     const buf = nextId && buffers.get(nextId);
     if (!buf || !d) { cancelPreNext(); return; }
@@ -592,7 +601,7 @@
     if (!ctx || !state) return;
     const ids = state.tracks.map((t) => t.id);
     const id = state.current;
-    const next = ids[ids.indexOf(id) + 1];
+    const next = nextTrackId(ids.indexOf(id));
     const keep = new Set([id, next]);
     for (const k of [...buffers.keys()]) if (!keep.has(k)) buffers.delete(k);
     for (const k of [...raw.keys()]) {
@@ -749,6 +758,7 @@
     applyRouting();
     renderStereo();
     renderTracks();
+    renderRepeat();
     loadCurrent();
     prefetchAll();
     reconcile();
@@ -803,6 +813,16 @@
     const d = curDuration();
     return Math.max(0, d ? Math.min(p, d) : p);
   };
+  function renderRepeat() {
+    const b = $("#repeatBtn");
+    if (!b) return;
+    const mode = repeatMode();
+    b.setAttribute("aria-pressed", String(mode !== "off"));
+    b.dataset.mode = mode;
+    b.setAttribute("aria-label", mode === "off" ? "Repeat off" : mode === "all" ? "Repeat all songs" : "Repeat current song");
+    b.title = mode === "off" ? "Repeat off — tap for repeat all" : mode === "all" ? "Repeat all songs — tap for repeat one" : "Repeat current song — tap to turn repeat off";
+    $("#repeatLabel").textContent = mode === "off" ? "Repeat off" : mode === "all" ? "Repeat all" : "Repeat one";
+  }
 
   // The song list. Its order is the play order, shared by everyone; sorting,
   // filtering and searching only change what this phone shows.
@@ -1154,6 +1174,10 @@
   $("#play").onclick = () => send({ type: state && state.playing ? "pause" : "play" });
   $("#next").onclick = () => send({ type: "next" });
   $("#prev").onclick = () => send({ type: "prev" });
+  $("#repeatBtn").onclick = () => {
+    const next = { off: "all", all: "one", one: "off" }[repeatMode()];
+    send({ type: "repeat", mode: next });
+  };
 
   function renderLatency() {
     $("#latVal").textContent = `${latencyMs} ms`;

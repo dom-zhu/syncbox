@@ -1349,11 +1349,17 @@
     return j;
   }
   function ytUpdateAddBtn() {
-    const b = $("#ytAddBtn");
-    if (!b) return;
     const n = ytJobs.filter((j) => !j.done).length;
-    b.textContent = n ? `+ YouTube (${n})` : "+ YouTube";
-    b.title = n ? `${n} YouTube job${n === 1 ? "" : "s"} running — tap to view` : "";
+    const b = $("#ytAddBtn");
+    if (b) {
+      b.textContent = n ? `+ YouTube (${n})` : "+ YouTube";
+      b.title = n ? `${n} YouTube job${n === 1 ? "" : "s"} running — tap to view` : "";
+    }
+    const chip = $("#ytActive");
+    if (chip) {
+      chip.textContent = n ? `${n} working` : "";
+      chip.classList.toggle("hidden", !n);
+    }
   }
   function ytCreateJobCard(job) {
     const el = document.createElement("div");
@@ -1725,14 +1731,45 @@
     ytUpdateAddBtn();
     ytRunJob(job);
   }
+  let ytSavedScroll = 0;
+  function ytLockBody(lock) {
+    const b = document.body;
+    if (lock) {
+      ytSavedScroll = window.scrollY || document.documentElement.scrollTop || 0;
+      b.style.position = "fixed";
+      b.style.top = `-${ytSavedScroll}px`;
+      b.style.left = "0";
+      b.style.right = "0";
+      b.style.width = "100%";
+      b.style.overflow = "hidden";
+    } else {
+      b.style.position = "";
+      b.style.top = "";
+      b.style.left = "";
+      b.style.right = "";
+      b.style.width = "";
+      b.style.overflow = "";
+      window.scrollTo(0, ytSavedScroll);
+    }
+  }
   const ytOpen = () => {
+    if ($("#yt").classList.contains("hidden")) ytLockBody(true);
     $("#yt").classList.remove("hidden");
+    const sc = $("#ytScroll");
+    if (sc) sc.scrollTop = 0;
     setTimeout(() => $("#ytSearchInput").focus(), 50);
   };
-  const ytHide = () => { $("#yt").classList.add("hidden"); };
+  const ytHide = () => {
+    if ($("#yt").classList.contains("hidden")) return;
+    $("#yt").classList.add("hidden");
+    ytLockBody(false);
+  };
   $("#ytAddBtn").onclick = ytOpen;
   $("#ytClose").onclick = ytHide;
   $("#yt").onclick = (e) => { if (e.target.id === "yt") ytHide(); };
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#yt").classList.contains("hidden")) ytHide();
+  });
   $("#ytSearchForm").onsubmit = async (e) => {
     e.preventDefault();
     const q = $("#ytSearchInput").value.trim();

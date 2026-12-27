@@ -191,12 +191,12 @@
 </main>
 
 <div id="yt" class="overlay dim hidden">
-  <div class="card ytCard">
+  <div class="card ytCard" role="dialog" aria-modal="true" aria-labelledby="ytTitle">
     <div class="ytHead">
-      <h2>YouTube</h2>
+      <h2 id="ytTitle">YouTube</h2>
+      <span id="ytActive" class="ytActive hidden"></span>
       <button id="ytClose" class="pill" type="button">Close</button>
     </div>
-    <p class="muted small">Search for a song or paste a YouTube link. It's fetched by TorBox, converted to audio in this browser, and added to this room's songs — or saved to this device.</p>
     <form id="ytSearchForm" class="ytForm" autocomplete="off">
       <input id="ytSearchInput" type="text" inputmode="search" placeholder="Search YouTube or paste a link" aria-label="Search YouTube or paste a link" autocomplete="off" enterkeyhint="search" required>
       <button id="ytSearchBtn" class="pill accent" type="submit">Search</button>
@@ -205,9 +205,12 @@
       <label for="ytFmt" class="muted small">Audio format</label>
       <select id="ytFmt"><option value="m4a">M4A (AAC)</option><option value="mp3">MP3</option></select>
     </div>
-    <div id="ytResults" class="ytResults"></div>
-    <div id="ytJobs" class="ytJobs"></div>
-    <p class="hint">You can start several videos at once — TorBox fetches them in parallel, conversions run up to 3 at a time, and each one is added to Songs automatically when it finishes. You can close this sheet while they run; the <b>+ YouTube</b> button shows how many are still working. Failed fetches retry automatically up to 3 times.</p>
+    <div id="ytScroll" class="ytScroll">
+      <p class="muted small ytIntro">Search for a song or paste a YouTube link. It's fetched by TorBox, converted to audio in this browser, and added to this room's songs — or saved to this device.</p>
+      <div id="ytJobs" class="ytJobs"></div>
+      <div id="ytResults" class="ytResults"></div>
+      <p class="hint">You can start several videos at once — TorBox fetches them in parallel, conversions run up to 3 at a time, and each one is added to Songs automatically when it finishes. You can close this sheet while they run; the <b>+ YouTube</b> button shows how many are still working. Failed fetches retry automatically up to 3 times.</p>
+    </div>
   </div>
 </div>
 <script src="/qrcode.js"></script>

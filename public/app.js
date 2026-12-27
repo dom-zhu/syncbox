@@ -1245,11 +1245,20 @@
         catch (err) { if (err.fatal || attempt >= 3) throw err; await sleep(1500 * attempt); }
       }
     }
-    const r = await fetch("/api/upload/done", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
-    });
-    const j = await r.json().catch(() => ({}));
+    let r, j;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        r = await fetch("/api/upload/done", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
+        });
+        j = await r.json().catch(() => ({}));
+        if (r.ok || (r.status < 500 && r.status !== 429) || attempt >= 3) break;
+      } catch (e) {
+        if (attempt >= 3) throw e;
+      }
+      await sleep(1500 * attempt);
+    }
     if (!r.ok) throw new Error(j.error || "upload didn't finish");
     if (!raw.has(id)) raw.set(id, f.arrayBuffer()); // no need to download what we just sent
     return { id, name, size: f.size, type };
@@ -1320,14 +1329,138 @@
     const d = new Date(iso + "T00:00:00Z");
     return isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
   };
-  let ytResults = [], ytBusy = false, ytCancelRequested = false, ytSearchSeq = 0;
-  function ytSetProgress(frac, text, cls) {
-    $("#ytBar").style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + "%";
-    const st = $("#ytJobStatus");
-    st.textContent = text || "";
-    st.className = "muted small ytJobStatus" + (cls ? " " + cls : "");
+  let ytResults = [], ytSearchSeq = 0, ytJobSeq = 0, ytJobs = [];
+  const YT_MAX_CONVERSIONS = 3;
+  let ytConvActive = 0;
+  const ytConvWaiters = [];
+  const ytCancelError = () => Object.assign(new Error("cancelled"), { cancelled: true });
+  const isYtCancel = (e) => !!(e && (e.cancelled || /cancel/i.test(e.name || "")));
+  async function ytFetchJson(url, opts) {
+    let r;
+    try { r = await fetch(url, opts); }
+    catch (e) { const err = new Error("connection problem"); err.retryable = true; throw err; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(j.error || ("HTTP " + r.status));
+      err.status = r.status;
+      err.retryable = r.status >= 500 || r.status === 429 || r.status === 408;
+      throw err;
+    }
+    return j;
   }
-  function ytSetJobTitle(title) { $("#ytJobTitle").textContent = title || "YouTube video"; }
+  function ytUpdateAddBtn() {
+    const b = $("#ytAddBtn");
+    if (!b) return;
+    const n = ytJobs.filter((j) => !j.done).length;
+    b.textContent = n ? `+ YouTube (${n})` : "+ YouTube";
+    b.title = n ? `${n} YouTube job${n === 1 ? "" : "s"} running — tap to view` : "";
+  }
+  function ytCreateJobCard(job) {
+    const el = document.createElement("div");
+    el.className = "ytJob";
+    const head = document.createElement("div");
+    head.className = "ytJobHead";
+    const title = document.createElement("div");
+    title.className = "ytJobTitle";
+    title.textContent = job.title;
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "pill";
+    btn.textContent = "Cancel";
+    btn.onclick = () => {
+      if (!job.done) {
+        ytCancelJob(job);
+        btn.disabled = true;
+        btn.textContent = "Cancelling…";
+      } else {
+        if (job.cleanup) { try { job.cleanup(); } catch {} job.cleanup = null; }
+        el.remove();
+        ytJobs = ytJobs.filter((x) => x !== job);
+        ytUpdateAddBtn();
+      }
+    };
+    head.append(title, btn);
+    const prog = document.createElement("div");
+    prog.className = "progress ytProgress";
+    const bar = document.createElement("div");
+    prog.appendChild(bar);
+    const status = document.createElement("div");
+    status.className = "muted small ytJobStatus";
+    status.textContent = "Starting…";
+    el.append(head, prog, status);
+    const box = $("#ytJobs");
+    if (box) box.appendChild(el);
+    const finished = ytJobs.filter((j) => j.done);
+    while (finished.length > 8) {
+      const old = finished.shift();
+      if (old.cleanup) { try { old.cleanup(); } catch {} old.cleanup = null; }
+      if (old.el) old.el.remove();
+      ytJobs = ytJobs.filter((x) => x !== old);
+    }
+    job.el = el; job.titleEl = title; job.barEl = bar; job.statusEl = status; job.btnEl = btn;
+  }
+  function ytSetJob(job, frac, text, cls) {
+    job.progress = frac;
+    if (!job.el) return;
+    job.barEl.style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + "%";
+    job.statusEl.textContent = text || "";
+    job.statusEl.className = "muted small ytJobStatus" + (cls ? " " + cls : "");
+  }
+  function ytFinishJob(job) {
+    job.done = true;
+    if (job.btnEl) {
+      job.btnEl.disabled = false;
+      job.btnEl.textContent = "Dismiss";
+    }
+    ytUpdateAddBtn();
+  }
+  function ytDeleteTorBox(job, id) {
+    const jid = id !== undefined ? id : job.tbJobId;
+    if (!jid) return;
+    if (job.tbJobId === jid) job.tbJobId = null;
+    fetch("/api/youtube/job?id=" + encodeURIComponent(jid), { method: "DELETE" }).catch(() => {});
+  }
+  function ytConvSlot(job) {
+    return new Promise((resolve, reject) => {
+      if (job.cancelRequested) return reject(ytCancelError());
+      const grant = () => {
+        ytConvActive++;
+        job.waitingSlot = null;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          ytConvActive--;
+          while (ytConvWaiters.length) {
+            const w = ytConvWaiters.shift();
+            if (w.job.cancelRequested) { w.reject(ytCancelError()); continue; }
+            w.grant();
+            break;
+          }
+        });
+      };
+      if (ytConvActive < YT_MAX_CONVERSIONS) grant();
+      else {
+        const waiter = { job, grant, reject };
+        job.waitingSlot = waiter;
+        ytConvWaiters.push(waiter);
+        ytSetJob(job, 0.1, "Waiting for a conversion slot…");
+      }
+    });
+  }
+  function ytCancelJob(job) {
+    if (!job || job.done) return;
+    job.cancelRequested = true;
+    if (job.waitingSlot) {
+      const w = job.waitingSlot;
+      job.waitingSlot = null;
+      const i = ytConvWaiters.indexOf(w);
+      if (i >= 0) ytConvWaiters.splice(i, 1);
+      try { w.reject(ytCancelError()); } catch {}
+    }
+    if (job.lib && job.lib.cancel) { try { job.lib.cancel(job.libId); } catch {} }
+    ytDeleteTorBox(job);
+    ytSetJob(job, job.progress || 0, "Cancelling…");
+  }
   function ytPaintResults() {
     const box = $("#ytResults");
     box.innerHTML = "";
@@ -1362,7 +1495,6 @@
       const save = document.createElement("button");
       save.type = "button"; save.className = "pill"; save.textContent = "Save";
       save.title = "Convert and save the audio file to this device";
-      add.disabled = save.disabled = ytBusy;
       add.onclick = () => ytStart(item, "add");
       save.onclick = () => ytStart(item, "save");
       btns.append(add, save);
@@ -1381,11 +1513,10 @@
   }
   async function ytSearch(q) {
     q = q.trim();
-    if (!q || ytBusy) return;
+    if (!q) return;
     const seq = ++ytSearchSeq;
     ytResults = [];
     $("#ytResults").innerHTML = "";
-    $("#ytJob").classList.add("hidden");
     try {
       if (ytLooksLikeLink(q)) {
         const id = ytParseId(q);
@@ -1423,73 +1554,130 @@
       if (seq === ytSearchSeq) $("#ytResults").innerHTML = `<p class="muted small">${esc(e.message)}</p>`;
     }
   }
-  async function ytStart(item, action) {
-    if (ytBusy) return;
-    const fmtKey = $("#ytFmt").value === "mp3" ? "mp3" : "m4a";
-    const fmt = YT_FMT[fmtKey];
-    ytBusy = true; ytCancelRequested = false;
-    ytPaintResults();
-    const jobBox = $("#ytJob"), cancelBtn = $("#ytCancel");
-    jobBox.classList.remove("hidden");
-    cancelBtn.classList.remove("hidden");
-    cancelBtn.disabled = false;
-    cancelBtn.textContent = "Cancel";
-    ytSetJobTitle(item.title || "YouTube video");
-    ytSetProgress(0.02, "Starting…");
-    let jobId = null;
+  async function ytGetJobRetry(job, id) {
+    let fails = 0;
+    for (;;) {
+      if (job.cancelRequested) throw ytCancelError();
+      try {
+        const s = await ytFetchJson("/api/youtube/job?id=" + encodeURIComponent(id));
+        fails = 0;
+        return s;
+      } catch (e) {
+        if (isYtCancel(e) || job.cancelRequested) throw ytCancelError();
+        fails++;
+        if (!e.retryable || fails >= 4) throw e;
+        ytSetJob(job, job.progress || 0.08, `Connection issue (${e.message}) — retrying (${fails}/4)…`, "warn");
+        await sleep(1000 * fails);
+      }
+    }
+  }
+  async function ytFetchTorBox(job) {
+    let lastErr = null;
+    for (let fetchAttempt = 1; fetchAttempt <= 3; fetchAttempt++) {
+      if (job.cancelRequested) throw ytCancelError();
+      let jobId = 0;
+      try {
+        let created = null, createErr = null;
+        for (let ca = 1; ca <= 2; ca++) {
+          if (job.cancelRequested) throw ytCancelError();
+          try {
+            created = await ytFetchJson("/api/youtube/job", {
+              method: "POST", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ videoId: job.itemId, room, by: myName }),
+            });
+            break;
+          } catch (e) {
+            if (isYtCancel(e) || job.cancelRequested) throw ytCancelError();
+            createErr = e;
+            if (!e.retryable || ca >= 2) break;
+            ytSetJob(job, 0.03, `Couldn't start (${e.message}) — retrying…`, "warn");
+            await sleep(1000);
+          }
+        }
+        if (!created) throw createErr || new Error("Couldn't start the download");
+        jobId = job.tbJobId = created.id;
+        ytSetJob(job, 0.05, created.cached ? "TorBox has it cached — almost ready…" : "TorBox is fetching the video from YouTube…");
+        const started = Date.now();
+        for (;;) {
+          await sleep(created.cached ? 600 : 1500);
+          if (job.cancelRequested) throw ytCancelError();
+          const s = await ytGetJobRetry(job, jobId);
+          if (s.status === "ready") return { ...s, jobId };
+          if (s.status === "error") throw new Error(s.error || "TorBox couldn't fetch this video");
+          const bits = [String(s.status || "working")];
+          if (s.size) bits.push(mb(s.size));
+          if (s.speed) bits.push((s.speed / 1e6).toFixed(1) + " MB/s");
+          if (s.eta) bits.push("eta " + s.eta + "s");
+          bits.push(Math.round((Date.now() - started) / 1000) + "s");
+          ytSetJob(job, 0.08, "TorBox: " + bits.join(" · "));
+          if (Date.now() - started > 15 * 60 * 1000) throw new Error("Timed out waiting for TorBox");
+        }
+      } catch (e) {
+        if (isYtCancel(e) || job.cancelRequested) throw ytCancelError();
+        lastErr = e;
+        if (jobId) ytDeleteTorBox(job, jobId);
+        if (fetchAttempt >= 3) throw lastErr;
+        const wait = fetchAttempt * 2000;
+        ytSetJob(job, 0.05, `Fetch failed: ${e.message} — retrying (${fetchAttempt}/3) in ${wait / 1000}s…`, "warn");
+        await sleep(wait);
+      }
+    }
+    throw lastErr || new Error("TorBox couldn't fetch this video");
+  }
+  async function ytConvertRetry(job, ready, outName) {
+    job.lib = await ensureYtConvertLib();
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (job.cancelRequested) throw ytCancelError();
+      const release = await ytConvSlot(job);
+      let failed = null;
+      try {
+        if (job.cancelRequested) throw ytCancelError();
+        let last = 0;
+        return await job.lib.run({
+          id: job.libId,
+          url: location.origin + ready.path,
+          format: job.fmtKey,
+          filename: outName,
+          onProgress: (p, bytes) => {
+            const now = Date.now();
+            if (p < 1 && now - last < 120) return;
+            last = now;
+            ytSetJob(job, 0.1 + p * 0.55, `Converting to ${job.fmt.label}… ${Math.round(p * 100)}%` + (bytes ? " · " + mb(bytes) : ""));
+          },
+        });
+      } catch (e) {
+        failed = e;
+        if (isYtCancel(e) || job.cancelRequested || /cancel/i.test(e.name || "")) throw ytCancelError();
+      } finally {
+        release();
+      }
+      lastErr = failed;
+      if (attempt >= 3) break;
+      if (job.cancelRequested) throw ytCancelError();
+      ytSetJob(job, 0.1, `Conversion failed (${failed.message}) — retrying (${attempt}/3)…`, "warn");
+      await sleep(attempt * 1500);
+    }
+    throw lastErr || new Error("Conversion failed");
+  }
+  async function ytRunJob(job) {
     let converted = null;
     try {
-      const jr = await fetch("/api/youtube/job", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ videoId: item.id, room, by: myName }),
-      });
-      const j = await jr.json().catch(() => ({}));
-      if (!jr.ok) throw new Error(j.error || "Couldn't start the download");
-      jobId = j.id;
-      ytSetProgress(0.05, j.cached ? "TorBox has it cached — almost ready…" : "TorBox is fetching the video from YouTube…");
-      const started = Date.now();
-      let ready = null;
-      for (;;) {
-        await sleep(j.cached ? 600 : 1500);
-        if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
-        const r = await fetch("/api/youtube/job?id=" + encodeURIComponent(jobId));
-        const s = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(s.error || "Download failed");
-        if (s.status === "ready") { ready = s; break; }
-        if (s.status === "error") throw new Error(s.error || "TorBox couldn't fetch this video");
-        const bits = [String(s.status || "working")];
-        if (s.size) bits.push(mb(s.size));
-        if (s.speed) bits.push((s.speed / 1e6).toFixed(1) + " MB/s");
-        if (s.eta) bits.push("eta " + s.eta + "s");
-        bits.push(Math.round((Date.now() - started) / 1000) + "s");
-        ytSetProgress(0.08, "TorBox: " + bits.join(" · "));
-        if (Date.now() - started > 15 * 60 * 1000) throw new Error("Timed out waiting for TorBox");
-      }
-      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      const title = String(ready.title || item.title || "YouTube video").replace(/\s+/g, " ").trim();
+      if (job.cancelRequested) throw ytCancelError();
+      const ready = await ytFetchTorBox(job);
+      if (job.cancelRequested) throw ytCancelError();
+      const title = String(ready.title || job.title || "YouTube video").replace(/\s+/g, " ").trim().replace(/\.(webm|mp4|m4a|mp3)$/i, "");
       const base = title.replace(/[\\/:*?"<>|]/g, "_").replace(/\.+$/, "").slice(0, 100) || "YouTube audio";
-      const outName = base + "." + fmt.ext;
-      ytSetJobTitle(title);
-      ytSetProgress(0.1, "Loading converter…");
-      const lib = await ensureYtConvertLib();
-      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      let last = 0;
-      converted = await lib.run({
-        url: location.origin + ready.path,
-        format: fmtKey,
-        filename: outName,
-        onProgress: (p, bytes) => {
-          const now = Date.now();
-          if (p < 1 && now - last < 120) return;
-          last = now;
-          ytSetProgress(0.1 + p * 0.55, `Converting to ${fmt.label}… ${Math.round(p * 100)}%` + (bytes ? " · " + mb(bytes) : ""));
-        },
-      });
-      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
-      await fetch("/api/youtube/job?id=" + encodeURIComponent(jobId), { method: "DELETE" }).catch(() => {});
-      jobId = null;
-      if (action === "save") {
-        ytSetProgress(0.68, "Starting download…");
+      const outName = base + "." + job.fmt.ext;
+      job.title = title;
+      if (job.titleEl) job.titleEl.textContent = title;
+      ytSetJob(job, 0.1, "Loading converter…");
+      converted = await ytConvertRetry(job, ready, outName);
+      if (job.cancelRequested) throw ytCancelError();
+      ytDeleteTorBox(job, ready.jobId);
+      if (job.action === "save") {
+        ytSetJob(job, 0.68, "Starting download…");
+        const savedSize = converted.size;
         const a = document.createElement("a");
         a.href = converted.blobUrl;
         a.download = converted.filename || outName;
@@ -1497,49 +1685,62 @@
         document.body.appendChild(a);
         a.click();
         a.remove();
-        ytSetProgress(1, `Saved ${outName} (${mb(converted.size)}) — check your Downloads. It wasn't added to this room.`, "ok");
-      } else {
-        ytSetProgress(0.68, "Uploading to SyncBox…");
-        const up = await uploadSong(converted.file, {
-          name: base,
-          type: fmt.mime,
-          onProgress: (done, total) => ytSetProgress(0.68 + 0.32 * (done / total), `Uploading to SyncBox… ${mb(done)} of ${mb(total)}`),
-        });
-        if (converted.cleanup) converted.cleanup();
+        job.cleanup = converted.cleanup || null;
         converted = null;
-        ytSetProgress(1, `Added "${up.name}" to Songs — it plays in sync like any upload.`, "ok");
+        ytSetJob(job, 1, `Saved ${outName} (${mb(savedSize)}) — check your Downloads. It wasn't added to this room.`, "ok");
+        ytFinishJob(job);
+      } else {
+        ytSetJob(job, 0.68, "Uploading to SyncBox…");
+        const file = converted.file;
+        const cleanup = converted.cleanup || null;
+        const up = await uploadSong(file, {
+          name: base,
+          type: job.fmt.mime,
+          onProgress: (done, total) => ytSetJob(job, 0.68 + 0.32 * (done / total), `Uploading to SyncBox… ${mb(done)} of ${mb(total)}`),
+        });
+        if (cleanup) cleanup();
+        converted = null;
+        ytSetJob(job, 1, `Added "${up.name}" to Songs — it plays in sync like any upload.`, "ok");
+        ytFinishJob(job);
       }
     } catch (e) {
-      if (e.cancelled || ytCancelRequested) ytSetProgress(0, "Cancelled.");
-      else ytSetProgress(0, "Error: " + (e && e.message ? e.message : String(e)), "bad");
-      if (jobId) fetch("/api/youtube/job?id=" + encodeURIComponent(jobId), { method: "DELETE" }).catch(() => {});
-    } finally {
-      ytBusy = false;
-      cancelBtn.classList.add("hidden");
-      ytPaintResults();
+      if (converted && converted.cleanup) { try { converted.cleanup(); } catch {} }
+      if (job.tbJobId) ytDeleteTorBox(job);
+      if (isYtCancel(e) || job.cancelRequested) ytSetJob(job, 0, "Cancelled.");
+      else ytSetJob(job, 0, "Error: " + (e && e.message ? e.message : String(e)), "bad");
+      ytFinishJob(job);
     }
   }
-  const ytOpen = () => { $("#yt").classList.remove("hidden"); setTimeout(() => $("#ytSearchInput").focus(), 50); };
-  const ytHide = () => { if (ytBusy) return; $("#yt").classList.add("hidden"); };
+  function ytStart(item, action) {
+    const fmtKey = $("#ytFmt").value === "mp3" ? "mp3" : "m4a";
+    const fmt = YT_FMT[fmtKey];
+    ytJobSeq++;
+    const job = {
+      key: ytJobSeq, libId: "ytjob-" + ytJobSeq, itemId: item.id, action, fmtKey, fmt,
+      title: item.title || "YouTube video", cancelRequested: false, done: false,
+      progress: 0, tbJobId: null, waitingSlot: null, lib: null, cleanup: null,
+    };
+    ytJobs.push(job);
+    ytCreateJobCard(job);
+    ytUpdateAddBtn();
+    ytRunJob(job);
+  }
+  const ytOpen = () => {
+    $("#yt").classList.remove("hidden");
+    setTimeout(() => $("#ytSearchInput").focus(), 50);
+  };
+  const ytHide = () => { $("#yt").classList.add("hidden"); };
   $("#ytAddBtn").onclick = ytOpen;
   $("#ytClose").onclick = ytHide;
   $("#yt").onclick = (e) => { if (e.target.id === "yt") ytHide(); };
   $("#ytSearchForm").onsubmit = async (e) => {
     e.preventDefault();
-    if (ytBusy) return;
     const q = $("#ytSearchInput").value.trim();
     if (!q) return;
     const btn = $("#ytSearchBtn");
     btn.disabled = true; btn.textContent = "Searching…";
     try { await ytSearch(q); }
     finally { btn.disabled = false; btn.textContent = "Search"; }
-  };
-  $("#ytCancel").onclick = () => {
-    if (!ytBusy) return;
-    ytCancelRequested = true;
-    const b = $("#ytCancel");
-    b.disabled = true; b.textContent = "Cancelling…";
-    try { if (window.YTConvert) window.YTConvert.cancel(); } catch {}
   };
 
   // Storage is shared by all rooms, so ask the server for the total when ours changes

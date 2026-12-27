@@ -670,16 +670,28 @@ export default {
       const yt = parseYouTube(String(b.url || b.videoId || ""));
       if (!yt) return json({ error: "That doesn't look like a YouTube link" }, 400);
       if (b.room && !(await findRoom(env, String(b.room)))) return noRoom();
-      try {
-        const form = new FormData();
-        form.set("link", yt.url);
-        const created = await torbox(env.TORBOX_TOKEN, "/webdl/createwebdownload", { method: "POST", body: form });
-        const id = created.data?.webdownload_id;
-        if (!id) return json({ error: "TorBox didn't return a download id" }, 502);
-        ytJobs.set(id, Date.now());
-        if (ytJobs.size > 500) ytJobs.delete(ytJobs.keys().next().value);
-        return json({ id, cached: /cached/i.test(created.detail || ""), videoId: yt.id });
-      } catch (e) { return json({ error: "TorBox couldn't fetch that video: " + e.message }, 502); }
+      let created = null, lastErr = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const form = new FormData();
+          form.set("link", yt.url);
+          created = await torbox(env.TORBOX_TOKEN, "/webdl/createwebdownload", { method: "POST", body: form });
+          if (created.data?.webdownload_id) break;
+          lastErr = new Error("TorBox didn't return a download id");
+          console.error("yt-create-failed", JSON.stringify({ videoId: yt.id, attempt, error: lastErr.message }));
+        } catch (e) {
+          lastErr = e;
+          console.error("yt-create-failed", JSON.stringify({ videoId: yt.id, attempt, error: e.message, http: e.http || null }));
+        }
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
+      }
+      const id = created?.data?.webdownload_id;
+      if (!id) return json({ error: "TorBox couldn't fetch that video: " + (lastErr ? lastErr.message : "unknown error") }, 502);
+      ytJobs.set(id, Date.now());
+      if (ytJobs.size > 500) ytJobs.delete(ytJobs.keys().next().value);
+      const cached = /cached/i.test(created.detail || "");
+      console.log("yt-job-created", JSON.stringify({ id, videoId: yt.id, cached }));
+      return json({ id, cached, videoId: yt.id });
     }
     if (url.pathname === "/api/youtube/job" && request.method === "GET") {
       if (!env.TORBOX_TOKEN) return json({ error: "YouTube downloads aren't set up on this server" }, 503);
@@ -692,8 +704,10 @@ export default {
       } catch (e) {
         // A brand-new download can briefly be missing from TorBox's lookup; keep polling.
         if (/no web downloads found/i.test(e.message) && Date.now() - (ytJobs.get(id) || 0) < 60000) {
+          console.warn("yt-job-missing-transient", JSON.stringify({ id, error: e.message }));
           return json({ status: "working", title: "", size: 0, speed: 0, eta: 0 });
         }
+        console.error("yt-job-poll-failed", JSON.stringify({ id, error: e.message, http: e.http || null }));
         return json({ error: "TorBox: " + e.message }, 502);
       }
       if (!item) {
@@ -701,7 +715,10 @@ export default {
         return json({ error: "No such download" }, 404);
       }
       const state = String(item.download_state || "").toLowerCase();
-      if (/error|failed|missing/.test(state)) return json({ status: "error", error: item.error || state, title: item.name });
+      if (/error|failed|missing/.test(state)) {
+        console.error("yt-job-failed", JSON.stringify({ id, title: item.name || "", url: item.original_url || "", state, error: item.error || null }));
+        return json({ status: "error", error: item.error || state, title: item.name });
+      }
       const files = item.files || [];
       if (files.length && (state === "cached" || state === "completed" || item.download_present || item.download_finished)) {
         const file = files.find((f) => /^(video|audio)\//.test(f.mimetype || "")) || files[0];
@@ -734,7 +751,10 @@ export default {
       if (!Number.isInteger(id) || id <= 0) return json({ error: "Bad job id" }, 400);
       let rec;
       try { rec = await resolveYtFile(env.TORBOX_TOKEN, id); }
-      catch (e) { return json({ error: (e.status === 404 ? "" : "TorBox: ") + e.message }, e.status === 404 ? 404 : 502); }
+      catch (e) {
+        console.error("yt-file-resolve-failed", JSON.stringify({ id, error: e.message, status: e.status || null }));
+        return json({ error: (e.status === 404 ? "" : "TorBox: ") + e.message }, e.status === 404 ? 404 : 502);
+      }
       const range = request.headers.get("range");
       const tryFetch = (link) => fetch(link, { method: request.method, headers: range ? { range } : {}, redirect: "follow" });
       let up;
@@ -744,8 +764,14 @@ export default {
           rec = await resolveYtFile(env.TORBOX_TOKEN, id, true);
           up = await tryFetch(rec.link);
         }
-      } catch (e) { return json({ error: "Could not reach the file: " + e.message }, 502); }
-      if (!up.ok && up.status !== 206) return json({ error: "TorBox file server returned HTTP " + up.status }, 502);
+      } catch (e) {
+        console.error("yt-file-upstream-error", JSON.stringify({ id, error: e.message }));
+        return json({ error: "Could not reach the file: " + e.message }, 502);
+      }
+      if (!up.ok && up.status !== 206) {
+        console.error("yt-file-upstream-status", JSON.stringify({ id, status: up.status }));
+        return json({ error: "TorBox file server returned HTTP " + up.status }, 502);
+      }
       const out = new Headers();
       out.set("content-type", "application/octet-stream");
       out.set("content-disposition", `attachment; filename="${String(rec.name).replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(rec.name)}`);

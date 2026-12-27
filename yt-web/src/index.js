@@ -521,6 +521,7 @@ export default {
       try {
         rec = await resolveFileLink(env.TORBOX_TOKEN, id);
       } catch (e) {
+        console.error("ytgrab-file-resolve-failed", JSON.stringify({ id, error: e.message, status: e.status || null }));
         return json({ error: (e.status === 404 ? "" : "TorBox: ") + e.message }, e.status === 404 ? 404 : 502);
       }
       const range = request.headers.get("range");
@@ -534,9 +535,13 @@ export default {
           up = await tryFetch(rec.link);
         }
       } catch (e) {
+        console.error("ytgrab-file-upstream-error", JSON.stringify({ id, error: e.message }));
         return json({ error: "Could not reach the file: " + e.message }, 502);
       }
-      if (!up.ok && up.status !== 206) return json({ error: "TorBox file server returned HTTP " + up.status }, 502);
+      if (!up.ok && up.status !== 206) {
+        console.error("ytgrab-file-upstream-status", JSON.stringify({ id, status: up.status }));
+        return json({ error: "TorBox file server returned HTTP " + up.status }, 502);
+      }
       const name = rec.name;
       const out = new Headers();
       out.set("content-type", contentType(name));
@@ -562,23 +567,31 @@ export default {
         : videoMetaCached(env, yt.id)
             .then((m) => ({ ...meta, uploadDate: meta.uploadDate || m.uploadDate, views: meta.views || m.views }))
             .catch(() => meta);
-      let created, filled;
-      try {
-        const form = new FormData();
-        form.set("link", yt.url);
-        [created, filled] = await Promise.all([
-          tb(env.TORBOX_TOKEN, "/webdl/createwebdownload", { method: "POST", body: form }),
-          metaP,
-        ]);
-      } catch (e) {
-        return json({ error: "TorBox couldn't fetch that video: " + e.message }, 502);
+      let created = null, lastErr = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const form = new FormData();
+          form.set("link", yt.url);
+          created = await tb(env.TORBOX_TOKEN, "/webdl/createwebdownload", { method: "POST", body: form });
+          if (created.data?.webdownload_id) break;
+          lastErr = new Error("TorBox didn't return a download id");
+          console.error("ytgrab-create-failed", JSON.stringify({ videoId: yt.id, attempt, error: lastErr.message }));
+        } catch (e) {
+          lastErr = e;
+          console.error("ytgrab-create-failed", JSON.stringify({ videoId: yt.id, attempt, error: e.message, http: e.http || null }));
+        }
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1000));
       }
-      const id = created.data?.webdownload_id;
-      if (!id) return json({ error: "TorBox didn't return a download id" }, 502);
+      let filled = meta;
+      try { filled = await metaP; } catch {}
+      const id = created?.data?.webdownload_id;
+      if (!id) return json({ error: "TorBox couldn't fetch that video: " + (lastErr ? lastErr.message : "unknown error") }, 502);
       try {
         await vaultStub(env)?.pendingSet(id, { ...filled, videoId: yt.id, at: Date.now() });
       } catch {}
-      return json({ id, cached: /cached/i.test(created.detail || ""), videoId: yt.id });
+      const cached = /cached/i.test(created.detail || "");
+      console.log("ytgrab-job-created", JSON.stringify({ id, videoId: yt.id, cached }));
+      return json({ id, cached, videoId: yt.id });
     }
 
     const m = path.match(/^\/api\/jobs\/(\d+)$/);
@@ -601,10 +614,27 @@ export default {
       try {
         const d = await tb(env.TORBOX_TOKEN, `/webdl/myitem?id=${id}&bypass_cache=true&files=true`);
         item = d.data;
-      } catch (e) { return json({ error: "TorBox: " + e.message }, 502); }
-      if (!item) return json({ error: "No such download" }, 404);
+      } catch (e) {
+        let pending = null;
+        try { pending = await vaultStub(env)?.pendingGet(id); } catch {}
+        if (pending && Date.now() - (pending.at || 0) < 60000 && /no web downloads found/i.test(e.message)) {
+          console.warn("ytgrab-job-missing-transient", JSON.stringify({ id, error: e.message }));
+          return json({ status: "working", title: "", size: 0, speed: 0, eta: 0 });
+        }
+        console.error("ytgrab-job-poll-failed", JSON.stringify({ id, error: e.message, http: e.http || null }));
+        return json({ error: "TorBox: " + e.message }, 502);
+      }
+      if (!item) {
+        let pending = null;
+        try { pending = await vaultStub(env)?.pendingGet(id); } catch {}
+        if (pending && Date.now() - (pending.at || 0) < 60000) return json({ status: "working", title: "", size: 0, speed: 0, eta: 0 });
+        return json({ error: "No such download" }, 404);
+      }
       const state = String(item.download_state || "").toLowerCase();
       if (/error|failed|missing/.test(state)) {
+        let meta = {};
+        try { meta = (await vaultStub(env)?.pendingGet(id)) || {}; } catch {}
+        console.error("ytgrab-job-failed", JSON.stringify({ id, videoId: meta.videoId || "", title: item.name || "", url: item.original_url || "", state, error: item.error || null }));
         try { await vaultStub(env)?.forget(id); } catch {}
         return json({ status: "error", error: item.error || state, title: item.name });
       }
@@ -709,6 +739,23 @@ const PAGE = `<!doctype html>
   select.fmt { padding: 12px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); font-size: 14px; max-width: 100%; }
   .rec .ra select.fmt { padding: 9px 8px; font-size: 13px; }
   .convert { margin: 14px 0; padding: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+  #jobs { display: flex; flex-direction: column; gap: 10px; margin: 14px 0; }
+  .job { padding: 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+  .jobHead { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .jobTitle { font-weight: 600; overflow-wrap: anywhere; flex: 1; min-width: 0; }
+  .jobHead button { padding: 8px 12px; font-size: 13px; }
+  .jobMeta { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .jobStatus { font-size: 13px; color: var(--muted); margin-top: 8px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .jobStatus.ok { color: var(--ok); }
+  .jobStatus.err { color: var(--err); }
+  .jobActions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  .jobActions select.fmt { padding: 9px 8px; font-size: 13px; }
+  .jobActions button, .jobActions a.btn { padding: 9px 12px; font-size: 13px; }
+  .jobActions a.btn.primary { flex: 1 1 100%; text-align: center; }
+  #converts:empty { display: none; }
+  .convert .row { flex-wrap: wrap; }
+  .convert a.primary { flex: 1 1 100%; text-align: center; }
+  .convert .row button { padding: 9px 12px; font-size: 13px; }
   .bar { height: 8px; border-radius: 4px; background: #24272e; overflow: hidden; margin-top: 10px; }
   .bar > div { height: 100%; width: 0%; background: var(--accent); transition: width .2s; }
 </style>
@@ -727,50 +774,27 @@ const PAGE = `<!doctype html>
 
   <section id="app" class="hidden">
     <h1>YT Grab</h1>
-    <p class="muted">Search YouTube or paste a link — you get a download link.</p>
+    <p class="muted">Search YouTube or paste a link — start as many downloads as you like; they fetch in parallel and show up below.</p>
     <form id="f">
       <input id="q" type="text" inputmode="search" placeholder="Search YouTube or paste a link" autocomplete="off" enterkeyhint="search" required>
       <button id="go" class="primary" type="submit">Go</button>
     </form>
     <div id="results" class="hidden"></div>
     <div id="status" class="status"></div>
-    <div id="result" class="result hidden">
-      <div id="rtitle" class="rtitle"></div>
-      <div id="rmeta" class="rmeta"></div>
-      <div class="row">
-        <select id="fmt" class="fmt" aria-label="Download format">
-          <option value="original">Original (.webm)</option>
-          <option value="mp4">MP4 (video)</option>
-          <option value="m4a">M4A (audio)</option>
-          <option value="mp3">MP3 (audio)</option>
-        </select>
-        <a id="dl" class="primary" download>Download</a>
-      </div>
-      <div class="row">
-        <button id="copy" type="button">Copy link</button>
-        <button id="share" type="button">Share</button>
-        <button id="del" type="button" class="danger">Remove from TorBox</button>
-      </div>
-    </div>
-    <div id="convert" class="convert hidden">
-      <div id="ctitle" class="rtitle"></div>
-      <div class="bar"><div id="cfill"></div></div>
-      <div id="cstatus" class="status" style="margin:8px 0 0"></div>
-      <div class="row" style="margin-top:10px">
-        <a id="csave" class="primary hidden" download>Save file</a>
-        <button id="ccancel" type="button">Cancel</button>
-      </div>
-    </div>
+    <div id="jobs"></div>
+    <div id="converts"></div>
     <h2>Recent downloads</h2>
     <div id="recent"></div>
-    <p class="hint">Cached videos are instant; new ones take 30 s – a few minutes while TorBox downloads them from YouTube. Pick a format next to Download to convert in your browser: MP4 (H.264 + AAC), M4A or MP3 (audio only). Conversion streams the video and writes the result directly to disk — nothing is loaded into memory as a whole. Audio is fast; MP4 takes a while (keep the tab open). On an iPhone home-screen app, Download or Convert opens Safari and Safari's download manager saves to Files → Downloads.</p>
+    <p class="hint">Cached videos are instant; new ones take 30 s – a few minutes while TorBox downloads them from YouTube. Start several at once — each job gets its own card and retries automatically up to 3 times if TorBox or the network briefly fails. Pick a format next to Download to convert in your browser: MP4 (H.264 + AAC), M4A or MP3 (audio only); up to 3 conversions can run at once. Conversion streams the video and writes the result directly to disk — nothing is loaded into memory as a whole. On an iPhone home-screen app, Download or Convert opens Safari and Safari's download manager saves to Files → Downloads.</p>
   </section>
 </main>
 <script>
 (function () {
   var $ = function (s) { return document.querySelector(s); };
-  var current = null;
   var recent = [];
+  var jobs = [];
+  var jobSeq = 0;
+  var recentOwners = {};
 
   function setStatus(t, cls) { var e = $("#status"); e.textContent = t; e.className = "status" + (cls ? " " + cls : ""); }
   function showLock() { $("#app").classList.add("hidden"); $("#lock").classList.remove("hidden"); setTimeout(function () { try { $("#pin").focus(); } catch (e) {} }, 60); }
@@ -783,7 +807,7 @@ const PAGE = `<!doctype html>
     var r = await fetch(path, { method: opts.method || "GET", headers: headers, body: opts.body ? JSON.stringify(opts.body) : undefined, credentials: "same-origin" });
     var j = await r.json().catch(function () { return {}; });
     if (r.status === 401 && !opts.quiet) showLock();
-    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    if (!r.ok) { var err = new Error(j.error || ("HTTP " + r.status)); err.status = r.status; throw err; }
     return j;
   }
 
@@ -820,10 +844,15 @@ const PAGE = `<!doctype html>
     return base + "." + fmtExt(fmt);
   }
 
-  var converting = false;
+  var MAX_CONVERT = 3;
+  var convertSeq = 0;
+  var convertActive = 0;
+  var convertWaiters = [];
   var convertLibPromise = null;
-  var convertCleanup = null;
-  var cancelRequested = false;
+
+  function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function cancelErr() { var e = new Error("cancelled"); e.cancelled = true; e.name = "ConversionCanceledError"; return e; }
+  function isCancelErr(e) { return !!(e && (e.cancelled || /cancel/i.test(e.name || ""))); }
 
   function ensureConvertLib() {
     if (window.YTConvert) return Promise.resolve(window.YTConvert);
@@ -841,18 +870,14 @@ const PAGE = `<!doctype html>
     return convertLibPromise;
   }
 
-  function showConvertPanel(name) {
-    $("#convert").classList.remove("hidden");
-    $("#ctitle").textContent = name;
-    $("#csave").classList.add("hidden");
-    $("#cfill").style.width = "0%";
-    $("#cstatus").className = "status";
-    $("#ccancel").textContent = "Cancel";
+  function setConvertProgress(conv, p, text, cls) {
+    conv.fill.style.width = Math.max(0, Math.min(100, Math.round(p * 100))) + "%";
+    if (text) { conv.status.textContent = text; conv.status.className = "status" + (cls ? " " + cls : ""); }
   }
 
-  function setConvertProgress(p, text, cls) {
-    $("#cfill").style.width = Math.max(0, Math.min(100, Math.round(p * 100))) + "%";
-    if (text) { var e = $("#cstatus"); e.textContent = text; e.className = "status" + (cls ? " " + cls : ""); }
+  function iosOpenSafari(path) {
+    setStatus("Opening Safari — the download streams to Files → Downloads. If Safari doesn't open, tap Copy link and paste into Safari.", "");
+    window.location.href = "x-safari-" + location.origin + path;
   }
 
   function iosOpenConvert(path, fmt, outName) {
@@ -862,8 +887,113 @@ const PAGE = `<!doctype html>
     window.location.href = "x-safari-" + location.origin + q;
   }
 
-  function handleDownload(path, filename, fmt) {
+  function destroyConvertPanel(owner) {
+    var conv = owner && owner.conv;
+    if (!conv) return;
+    if (conv.converting) {
+      conv.cancelRequested = true;
+      if (conv.queued) cancelQueuedConvert(conv);
+      try { if (window.YTConvert) window.YTConvert.cancel(conv.libId); } catch (e) {}
+    }
+    if (conv.cleanup) { try { conv.cleanup(); } catch (e) {} conv.cleanup = null; }
+    if (conv.el && conv.el.parentNode) conv.el.parentNode.removeChild(conv.el);
+    owner.conv = null;
+  }
+
+  function showConvertPanel(owner, outName) {
+    if (owner.conv) {
+      if (owner.conv.converting) return null;
+      destroyConvertPanel(owner);
+    }
+    var el = div("convert");
+    el.appendChild(div("rtitle", outName));
+    var bar = div("bar");
+    var fill = document.createElement("div");
+    bar.appendChild(fill);
+    el.appendChild(bar);
+    var status = div("status");
+    status.style.margin = "8px 0 0";
+    el.appendChild(status);
+    var row = div("row");
+    row.style.marginTop = "10px";
+    var save = document.createElement("a");
+    save.className = "primary hidden";
+    save.setAttribute("download", "");
+    save.textContent = "Save file";
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    row.appendChild(save);
+    row.appendChild(cancel);
+    el.appendChild(row);
+    $("#converts").appendChild(el);
+    var conv = {
+      owner: owner, el: el, fill: fill, status: status, save: save, cancel: cancel,
+      converting: true, cancelRequested: false, cleanup: null, queued: false, waiter: null,
+      libId: "conv-" + (++convertSeq), blobUrl: null,
+    };
+    cancel.onclick = function () {
+      if (conv.converting) {
+        conv.cancelRequested = true;
+        cancel.textContent = "Cancelling…";
+        cancel.disabled = true;
+        if (conv.queued) cancelQueuedConvert(conv);
+        try { if (window.YTConvert) window.YTConvert.cancel(conv.libId); } catch (e) {}
+      } else {
+        destroyConvertPanel(owner);
+      }
+    };
+    owner.conv = conv;
+    return conv;
+  }
+
+  function cancelQueuedConvert(conv) {
+    conv.cancelRequested = true;
+    if (conv.waiter) {
+      conv.waiter.cancelRequested = true;
+      var i = convertWaiters.indexOf(conv.waiter);
+      if (i >= 0) convertWaiters.splice(i, 1);
+      try { conv.waiter.reject(cancelErr()); } catch (e) {}
+      conv.waiter = null;
+    }
+    conv.queued = false;
+  }
+
+  function convertSlot(conv) {
+    return new Promise(function (resolve, reject) {
+      if (conv.cancelRequested) { reject(cancelErr()); return; }
+      function grant() {
+        conv.queued = false;
+        conv.waiter = null;
+        convertActive++;
+        var released = false;
+        resolve(function () {
+          if (released) return;
+          released = true;
+          convertActive--;
+          while (convertWaiters.length) {
+            var w = convertWaiters.shift();
+            if (w.cancelRequested) { w.reject(cancelErr()); continue; }
+            w.grant();
+            break;
+          }
+        });
+      }
+      if (convertActive < MAX_CONVERT) grant();
+      else {
+        var waiter = { grant: grant, reject: reject, cancelRequested: false };
+        conv.queued = true;
+        conv.waiter = waiter;
+        convertWaiters.push(waiter);
+        setConvertProgress(conv, 0, "Waiting for a conversion slot…", "");
+      }
+    });
+  }
+
+  function startOwnerDownload(owner, path, filename, fmt) {
     if (!path) return;
+    owner.path = path;
+    owner.filename = filename || owner.filename || "";
     var outName = fmt === "original" ? (filename || "video.webm") : outputName(filename, fmt);
     if (isIosStandalone()) {
       if (fmt === "original") iosOpenSafari(path);
@@ -871,18 +1001,23 @@ const PAGE = `<!doctype html>
       return;
     }
     if (fmt === "original") { window.location.href = path; return; }
-    inlineConvert(path, fmt, outName);
+    inlineConvert(owner, fmt, outName);
   }
 
-  async function inlineConvert(path, fmt, outName) {
-    if (converting) { setStatus("A conversion is already running — finish or cancel it first.", "err"); return; }
+  async function inlineConvert(owner, fmt, outName) {
+    if (owner.conv && owner.conv.converting) {
+      setStatus("A conversion is already running for that item.", "err");
+      return;
+    }
+    if (owner.conv) destroyConvertPanel(owner);
     var writable = null;
     if (typeof window.showSaveFilePicker === "function") {
       try {
         var ext = fmtExt(fmt);
         var mime = fmt === "mp4" ? "video/mp4" : fmt === "m4a" ? "audio/mp4" : "audio/mpeg";
         var desc = fmt === "mp4" ? "MP4 video" : fmt === "m4a" ? "M4A audio" : "MP3 audio";
-        var accept = {}; accept[mime] = ["." + ext];
+        var accept = {};
+        accept[mime] = ["." + ext];
         var picker = await window.showSaveFilePicker({ suggestedName: outName, types: [{ description: desc, accept: accept }] });
         writable = await picker.createWritable();
       } catch (e) {
@@ -890,58 +1025,73 @@ const PAGE = `<!doctype html>
         writable = null;
       }
     }
-    converting = true;
-    cancelRequested = false;
-    if (convertCleanup) { try { convertCleanup(); } catch (e) {} convertCleanup = null; }
-    showConvertPanel(outName);
-    setConvertProgress(0, "Loading converter…", "");
+    var conv = showConvertPanel(owner, outName);
+    if (!conv) return;
+    setConvertProgress(conv, 0, "Loading converter…", "");
     try {
       var lib = await ensureConvertLib();
-      if (cancelRequested) { converting = false; $("#ccancel").textContent = "Close"; setConvertProgress(0, "Conversion cancelled.", "err"); return; }
-      var started = Date.now(), lastPaint = 0;
-      var res = await lib.run({
-        url: new URL(path, location.origin).href,
-        format: fmt,
-        filename: outName,
-        writable: writable || undefined,
-        onProgress: function (p, bytes) {
-          var now = Date.now();
-          if (now - lastPaint < 150 && p < 1) return;
-          lastPaint = now;
-          setConvertProgress(p, "Converting to " + fmtLabel(fmt) + "… " + Math.round(p * 100) + "% · " + fmtSize(bytes) + " · " + Math.round((now - started) / 1000) + "s", "");
-        },
-      });
-      converting = false;
-      $("#ccancel").textContent = "Close";
-      if (res.blobUrl) {
-        var save = $("#csave");
-        save.href = res.blobUrl;
-        save.setAttribute("download", outName);
-        save.textContent = "Save " + outName + " (" + fmtSize(res.size) + ")";
-        save.classList.remove("hidden");
-        convertCleanup = res.cleanup || null;
-        setConvertProgress(1, "Ready — tap Save to download " + outName + ".", "ok");
-      } else {
-        setConvertProgress(1, "Saved " + outName + " (" + fmtSize(res.size) + ").", "ok");
+      var lastErr = null;
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        if (conv.cancelRequested) throw cancelErr();
+        var release = await convertSlot(conv);
+        var failed = null;
+        try {
+          if (conv.cancelRequested) throw cancelErr();
+          var started = Date.now(), lastPaint = 0;
+          var res = await lib.run({
+            id: conv.libId,
+            url: new URL(owner.path, location.origin).href,
+            format: fmt,
+            filename: outName,
+            writable: writable || undefined,
+            onProgress: function (p, bytes) {
+              var now = Date.now();
+              if (now - lastPaint < 150 && p < 1) return;
+              lastPaint = now;
+              setConvertProgress(conv, p, "Converting to " + fmtLabel(fmt) + "… " + Math.round(p * 100) + "% · " + fmtSize(bytes) + " · " + Math.round((now - started) / 1000) + "s", "");
+            },
+          });
+          if (conv.cancelRequested) {
+            if (res && res.cleanup) { try { res.cleanup(); } catch (e2) {} }
+            return;
+          }
+          conv.converting = false;
+          conv.cancel.textContent = "Close";
+          conv.cancel.disabled = false;
+          if (res.blobUrl) {
+            conv.blobUrl = res.blobUrl;
+            conv.save.href = res.blobUrl;
+            conv.save.setAttribute("download", outName);
+            conv.save.textContent = "Save " + outName + " (" + fmtSize(res.size) + ")";
+            conv.save.classList.remove("hidden");
+            conv.cleanup = res.cleanup || null;
+            setConvertProgress(conv, 1, "Ready — tap Save to download " + outName + ".", "ok");
+          } else {
+            setConvertProgress(conv, 1, "Saved " + outName + " (" + fmtSize(res.size) + ").", "ok");
+          }
+          return;
+        } catch (e) {
+          failed = e;
+          if (isCancelErr(e) || conv.cancelRequested) throw cancelErr();
+        } finally {
+          release();
+        }
+        writable = null;
+        lastErr = failed;
+        if (attempt >= 3) break;
+        if (conv.cancelRequested) throw cancelErr();
+        setConvertProgress(conv, 0, "Conversion failed (" + failed.message + ") — retrying (" + attempt + "/3)…", "err");
+        await delay(attempt * 1500);
       }
+      throw lastErr || new Error("Conversion failed");
     } catch (e) {
-      converting = false;
-      $("#ccancel").textContent = "Close";
-      if (e && (e.name === "ConversionCanceledError" || /cancel/i.test(e.name || ""))) setConvertProgress(0, "Conversion cancelled.", "err");
-      else setConvertProgress(0, (e && e.message) || "Conversion failed", "err");
+      conv.converting = false;
+      conv.cancel.textContent = "Close";
+      conv.cancel.disabled = false;
+      if (isCancelErr(e) || conv.cancelRequested) setConvertProgress(conv, 0, "Conversion cancelled.", "err");
+      else setConvertProgress(conv, 0, (e && e.message) || "Conversion failed", "err");
     }
   }
-
-  $("#ccancel").onclick = async function () {
-    if (converting) {
-      cancelRequested = true;
-      this.textContent = "Cancelling…";
-      try { if (window.YTConvert) await window.YTConvert.cancel(); } catch (e) {}
-      return;
-    }
-    if (convertCleanup) { try { convertCleanup(); } catch (e) {} convertCleanup = null; }
-    $("#convert").classList.add("hidden");
-  };
 
   async function init() {
     try {
@@ -972,7 +1122,6 @@ const PAGE = `<!doctype html>
     ev.preventDefault();
     var q = $("#q").value.trim();
     if (!q) return;
-    $("#result").classList.add("hidden");
     if (isLink(q)) { startJob(q, null); return; }
     doSearch(q);
   };
@@ -1032,109 +1181,274 @@ const PAGE = `<!doctype html>
     }
   }
 
-  async function startJob(link, meta) {
-    $("#results").classList.add("hidden");
-    $("#result").classList.add("hidden");
-    var btn = $("#go");
-    btn.disabled = true; btn.textContent = "Starting…";
-    setStatus("Asking TorBox to fetch the video…", "");
-    try {
-      var payload = { url: link };
-      if (meta) payload.meta = { videoId: meta.id, title: meta.title, author: meta.author, duration: meta.duration, views: meta.views, published: meta.published, uploadDate: meta.uploadDate };
-      var job = await api("/api/jobs", { method: "POST", body: payload });
-      current = { id: job.id, url: "", path: "", title: "", filename: "", size: 0, videoId: job.videoId || (meta && meta.id) || "" };
-      setStatus(job.cached ? "Found in TorBox's cache — getting the link…" : "TorBox is downloading the video…", "");
-      poll(job.id);
-    } catch (e) { setStatus(e.message, "err"); }
-    btn.disabled = false; btn.textContent = "Go";
-  }
-
-  async function poll(id) {
-    var started = Date.now();
-    for (;;) {
-      await new Promise(function (r) { setTimeout(r, 1500); });
-      var j;
-      try { j = await api("/api/jobs/" + id); } catch (e) { setStatus(e.message, "err"); return; }
-      if (j.status === "ready") { showResult(j, id); loadRecent(); return; }
-      if (j.status === "error") { setStatus("TorBox failed: " + (j.error || "unknown error"), "err"); loadRecent(); return; }
-      var bits = [];
-      if (j.size) bits.push((j.size / 1e6).toFixed(1) + " MB");
-      if (j.speed) bits.push((j.speed / 1e6).toFixed(1) + " MB/s");
-      if (j.eta) bits.push("eta " + j.eta + "s");
-      setStatus("TorBox: " + (j.status || "working") + (bits.length ? " · " + bits.join(" · ") : "") + " · " + Math.round((Date.now() - started) / 1000) + "s", "");
-      if (Date.now() - started > 15 * 60 * 1000) { setStatus("This is taking unusually long. Try again in a bit.", "err"); return; }
+  function jobStatus(job, text, cls) {
+    if (job.statusEl) {
+      job.statusEl.textContent = text || "";
+      job.statusEl.className = "jobStatus" + (cls ? " " + cls : "");
     }
   }
-
-  function showResult(j, id) {
-    if (!current) current = {};
-    current.id = id;
-    current.url = j.url;
-    current.path = j.path || ("/api/file/" + id);
-    current.title = j.title || j.filename || "Video";
-    current.filename = j.filename || j.title || "video.webm";
-    current.size = j.size || 0;
-    current.videoId = j.videoId || current.videoId || "";
-    $("#rtitle").textContent = current.title;
+  function finishJob(job) {
+    job.done = true;
+    if (job.btnEl) { job.btnEl.disabled = false; job.btnEl.textContent = "Dismiss"; }
+  }
+  function finishJobCancelled(job) {
+    if (job.fillEl) job.fillEl.style.width = "0%";
+    jobStatus(job, "Cancelled.", "");
+    finishJob(job);
+  }
+  function createJobCard(job) {
+    var el = div("job");
+    var head = div("jobHead");
+    var title = div("jobTitle", job.title || "YouTube video");
+    var dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = "Cancel";
+    dismiss.onclick = function () {
+      if (!job.done) {
+        cancelJob(job);
+        dismiss.disabled = true;
+        dismiss.textContent = "Cancelling…";
+      } else {
+        if (job.conv) destroyConvertPanel(job);
+        if (el.parentNode) el.parentNode.removeChild(el);
+        jobs = jobs.filter(function (x) { return x !== job; });
+      }
+    };
+    head.appendChild(title);
+    head.appendChild(dismiss);
+    var meta = div("jobMeta", "");
+    meta.classList.add("hidden");
+    var progress = div("bar");
+    var fill = document.createElement("div");
+    progress.appendChild(fill);
+    var status = div("jobStatus", "");
+    var actions = div("jobActions");
+    actions.classList.add("hidden");
+    el.appendChild(head);
+    el.appendChild(meta);
+    el.appendChild(progress);
+    el.appendChild(status);
+    el.appendChild(actions);
+    $("#jobs").appendChild(el);
+    job.el = el;
+    job.titleEl = title;
+    job.metaEl = meta;
+    job.fillEl = fill;
+    job.statusEl = status;
+    job.actionsEl = actions;
+    job.btnEl = dismiss;
+  }
+  async function createJobWithRetry(job) {
+    var lastErr = null;
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      if (job.cancelRequested) throw cancelErr();
+      try {
+        var payload = { url: job.link };
+        if (job.meta) payload.meta = job.meta;
+        return await api("/api/jobs", { method: "POST", body: payload });
+      } catch (e) {
+        if (isCancelErr(e)) throw e;
+        lastErr = e;
+        var retryable = e.status === undefined || e.status >= 500 || e.status === 429 || e.status === 408;
+        if (!retryable || attempt >= 3) throw e;
+        jobStatus(job, "Couldn't start (" + e.message + ") — retrying (" + attempt + "/3)…", "err");
+        await delay(attempt * 2000);
+      }
+    }
+    throw lastErr;
+  }
+  async function getJobWithRetry(job, id) {
+    var fails = 0;
+    for (;;) {
+      if (job.cancelRequested) throw cancelErr();
+      try {
+        return await api("/api/jobs/" + id);
+      } catch (e) {
+        if (isCancelErr(e)) throw e;
+        fails++;
+        var retryable = e.status === undefined || e.status >= 500 || e.status === 429 || e.status === 408;
+        if (!retryable || fails >= 4) throw e;
+        jobStatus(job, "Connection issue (" + e.message + ") — retrying (" + fails + "/4)…", "err");
+        await delay(1000 * fails);
+      }
+    }
+  }
+  function startJob(link, meta) {
+    jobSeq++;
+    var job = {
+      key: "job-" + jobSeq, id: 0, link: link, videoId: (meta && meta.id) || "",
+      title: (meta && meta.title) || "YouTube video",
+      meta: meta ? { videoId: meta.id, title: meta.title, author: meta.author, duration: meta.duration, views: meta.views, published: meta.published, uploadDate: meta.uploadDate } : null,
+      filename: "", path: "", url: "", size: 0, cancelRequested: false, done: false, conv: null,
+    };
+    jobs.push(job);
+    createJobCard(job);
+    jobStatus(job, "Starting…", "");
+    setStatus("", "");
+    runJob(job);
+  }
+  async function runJob(job) {
+    var lastErr = null;
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      if (job.cancelRequested) { finishJobCancelled(job); return; }
+      var myId = 0;
+      try {
+        var created = await createJobWithRetry(job);
+        if (job.cancelRequested) {
+          if (created && created.id) { try { await api("/api/jobs/" + created.id, { method: "DELETE", quiet: true }); } catch (e) {} }
+          throw cancelErr();
+        }
+        myId = job.id = created.id;
+        jobStatus(job, created.cached ? "Found in TorBox's cache — getting the link…" : "TorBox is downloading the video…", "");
+        var started = Date.now();
+        for (;;) {
+          await delay(created.cached ? 600 : 1500);
+          if (job.cancelRequested) throw cancelErr();
+          var j = await getJobWithRetry(job, myId);
+          if (job.cancelRequested) throw cancelErr();
+          if (j.status === "ready") { showJobReady(job, j); return; }
+          if (j.status === "error") throw new Error("TorBox failed: " + (j.error || "unknown error"));
+          var bits = [];
+          if (j.size) bits.push((j.size / 1e6).toFixed(1) + " MB");
+          if (j.speed) bits.push((j.speed / 1e6).toFixed(1) + " MB/s");
+          if (j.eta) bits.push("eta " + j.eta + "s");
+          job.fillEl.style.width = "10%";
+          jobStatus(job, "TorBox: " + (j.status || "working") + (bits.length ? " · " + bits.join(" · ") : "") + " · " + Math.round((Date.now() - started) / 1000) + "s", "");
+          if (Date.now() - started > 15 * 60 * 1000) throw new Error("This is taking unusually long. Try again in a bit.");
+        }
+      } catch (e) {
+        if (isCancelErr(e) || job.cancelRequested) {
+          if (myId || job.id) { try { await api("/api/jobs/" + (myId || job.id), { method: "DELETE", quiet: true }); } catch (e2) {} job.id = 0; }
+          finishJobCancelled(job);
+          return;
+        }
+        lastErr = e;
+        if (myId || job.id) { try { await api("/api/jobs/" + (myId || job.id), { method: "DELETE", quiet: true }); } catch (e2) {} job.id = 0; }
+        if (attempt >= 3) {
+          if (job.fillEl) job.fillEl.style.width = "0%";
+          jobStatus(job, "Failed: " + e.message, "err");
+          finishJob(job);
+          return;
+        }
+        jobStatus(job, "Failed (" + e.message + ") — retrying in " + (attempt * 2) + "s (" + attempt + "/3)…", "err");
+        await delay(attempt * 2000);
+        if (job.cancelRequested) { finishJobCancelled(job); return; }
+      }
+    }
+    if (lastErr) {
+      if (job.fillEl) job.fillEl.style.width = "0%";
+      jobStatus(job, "Failed: " + lastErr.message, "err");
+      finishJob(job);
+    }
+  }
+  function showJobReady(job, j) {
+    job.url = j.url;
+    job.path = j.path || ("/api/file/" + job.id);
+    job.title = j.title || j.filename || job.title || "Video";
+    job.filename = j.filename || j.title || "video.webm";
+    job.size = j.size || 0;
+    job.videoId = j.videoId || job.videoId || "";
+    job.titleEl.textContent = job.title;
     var bits = [];
-    if (j.uploadDate) bits.push("Uploaded " + fmtDate(j.uploadDate)); else if (j.published) bits.push("Uploaded " + j.published);
+    if (j.uploadDate) bits.push("Uploaded " + fmtDate(j.uploadDate));
+    else if (j.published) bits.push("Uploaded " + j.published);
     if (j.views) bits.push(fmtCount(j.views) + " views");
     if (j.size) bits.push(fmtSize(j.size));
-    $("#rmeta").textContent = bits.join(" · ");
-    var a = $("#dl");
-    a.href = current.path;
-    a.setAttribute("download", current.filename);
-    updateDlLabel();
-    $("#result").classList.remove("hidden");
-    setStatus("Ready — " + current.filename, "ok");
+    job.metaEl.textContent = bits.join(" · ");
+    if (bits.length) job.metaEl.classList.remove("hidden");
+    job.fillEl.style.width = "100%";
+    jobStatus(job, "Ready — " + job.filename, "ok");
+    job.actionsEl.classList.remove("hidden");
+    job.actionsEl.innerHTML = "";
+    var sel = document.createElement("select");
+    sel.className = "fmt";
+    sel.setAttribute("aria-label", "Download format");
+    [["original", "Original (.webm)"], ["mp4", "MP4"], ["m4a", "M4A"], ["mp3", "MP3"]].forEach(function (o) {
+      var opt = document.createElement("option");
+      opt.value = o[0];
+      opt.textContent = o[1];
+      sel.appendChild(opt);
+    });
+    var dl = document.createElement("a");
+    dl.className = "btn primary";
+    dl.href = job.path;
+    dl.setAttribute("download", job.filename);
+    dl.textContent = isIosStandalone() ? "Download in Safari" : "Download";
+    sel.onchange = function () { updateJobDlLabel(job); };
+    dl.onclick = function (ev) { ev.preventDefault(); handleJobDownload(job); };
+    var cp = document.createElement("button");
+    cp.type = "button";
+    cp.textContent = "Copy link";
+    cp.onclick = async function () {
+      try {
+        await navigator.clipboard.writeText(location.origin + job.path);
+        cp.textContent = "Copied";
+        setTimeout(function () { cp.textContent = "Copy link"; }, 1200);
+      } catch (e) {}
+    };
+    var sh = document.createElement("button");
+    sh.type = "button";
+    sh.textContent = "Share";
+    if (!navigator.share) sh.classList.add("hidden");
+    sh.onclick = async function () {
+      var url = location.origin + job.path;
+      try { await navigator.share({ title: job.title || "Video", url: url }); } catch (e) {}
+    };
+    var rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "danger";
+    rm.textContent = "Remove from TorBox";
+    rm.onclick = async function () { await removeJob(job); };
+    job.actionsEl.appendChild(sel);
+    job.actionsEl.appendChild(dl);
+    job.actionsEl.appendChild(cp);
+    job.actionsEl.appendChild(sh);
+    job.actionsEl.appendChild(rm);
+    job.dlEl = dl;
+    job.fmtEl = sel;
+    finishJob(job);
+    updateJobDlLabel(job);
+    loadRecent();
   }
-
-  function iosOpenSafari(path) {
-    setStatus("Opening Safari — the download streams to Files → Downloads. If Safari doesn't open, tap Copy link and paste into Safari.", "");
-    window.location.href = "x-safari-" + location.origin + path;
-  }
-
-  function updateDlLabel() {
-    var a = $("#dl");
-    if (!a) return;
-    var fmt = $("#fmt").value || "original";
+  function updateJobDlLabel(job) {
+    if (!job || !job.dlEl || !job.fmtEl) return;
+    var fmt = job.fmtEl.value || "original";
     var ios = isIosStandalone();
-    if (fmt === "original") a.textContent = ios ? "Download in Safari" : "Download";
-    else a.textContent = ios ? "Convert in Safari" : "Convert & Save";
+    if (fmt === "original") job.dlEl.textContent = ios ? "Download in Safari" : "Download";
+    else job.dlEl.textContent = ios ? "Convert in Safari" : "Convert & Save";
   }
-  $("#fmt").addEventListener("change", updateDlLabel);
-
-  $("#dl").addEventListener("click", function (ev) {
-    ev.preventDefault();
-    if (!current || !current.path) return;
-    handleDownload(current.path, current.filename, $("#fmt").value || "original");
-  });
-
-  $("#copy").onclick = async function () {
-    if (!current || !current.path) return;
-    try {
-      await navigator.clipboard.writeText(location.origin + current.path);
-      $("#copy").textContent = "Copied";
-      setTimeout(function () { $("#copy").textContent = "Copy link"; }, 1200);
-    } catch (e) {}
-  };
-  $("#share").onclick = async function () {
-    if (!current || !current.path) return;
-    var url = location.origin + current.path;
-    if (!navigator.share) {
-      try { await navigator.clipboard.writeText(url); setStatus("Link copied.", "ok"); } catch (e) {}
+  function handleJobDownload(job) {
+    var fmt = job.fmtEl ? job.fmtEl.value : "original";
+    var outName = fmt === "original" ? (job.filename || "video.webm") : outputName(job.filename, fmt);
+    if (isIosStandalone()) {
+      if (fmt === "original") iosOpenSafari(job.path);
+      else iosOpenConvert(job.path, fmt, outName);
       return;
     }
-    try { await navigator.share({ title: current.title || "Video", url: url }); } catch (e) {}
-  };
-  if (!navigator.share) $("#share").classList.add("hidden");
-  $("#del").onclick = async function () {
-    if (!current || !current.id) return;
-    try { await api("/api/jobs/" + current.id, { method: "DELETE" }); } catch (e) {}
-    $("#result").classList.add("hidden");
-    setStatus("Removed from TorBox.", "");
+    if (fmt === "original") { window.location.href = job.path; return; }
+    inlineConvert(job, fmt, outName);
+  }
+  function cancelJob(job) {
+    if (!job || job.done) return;
+    job.cancelRequested = true;
+    if (job.id) {
+      var id = job.id;
+      job.id = 0;
+      api("/api/jobs/" + id, { method: "DELETE", quiet: true }).catch(function () {});
+    }
+    jobStatus(job, "Cancelling…", "");
+  }
+  async function removeJob(job) {
+    job.cancelRequested = true;
+    if (job.conv) destroyConvertPanel(job);
+    if (job.id) {
+      try { await api("/api/jobs/" + job.id, { method: "DELETE", quiet: true }); } catch (e) {}
+      job.id = 0;
+    }
+    if (job.el && job.el.parentNode) job.el.parentNode.removeChild(job.el);
+    jobs = jobs.filter(function (x) { return x !== job; });
     loadRecent();
-  };
+  }
 
   async function loadRecent() {
     try {
@@ -1207,7 +1521,9 @@ const PAGE = `<!doctype html>
       ev.preventDefault();
       var sel = t.parentNode && t.parentNode.querySelector ? t.parentNode.querySelector("select.fmt") : null;
       var fmt = sel ? sel.value : "original";
-      handleDownload(t.dataset.path, t.dataset.name, fmt);
+      var rid = t.dataset.id;
+      var owner = recentOwners[rid] || (recentOwners[rid] = { key: "rec-" + rid, conv: null });
+      startOwnerDownload(owner, t.dataset.path, t.dataset.name, fmt);
       return;
     }
     if (act === "copy") {
@@ -1221,7 +1537,9 @@ const PAGE = `<!doctype html>
     if (act === "del") {
       var id = Number(t.dataset.id);
       try { await api("/api/jobs/" + id, { method: "DELETE" }); } catch (e) {}
-      if (current && current.id === id) $("#result").classList.add("hidden");
+      var delOwner = recentOwners[t.dataset.id];
+      if (delOwner && delOwner.conv) destroyConvertPanel(delOwner);
+      delete recentOwners[t.dataset.id];
       setStatus("Removed from TorBox.", "");
       loadRecent();
       return;

@@ -183,11 +183,14 @@ input[type=range] { width: 100%; margin: 18px 0 4px; accent-color: var(--accent)
 .ytBtns { display: flex; flex-direction: column; gap: 5px; flex: 0 0 auto; }
 .ytBtns .pill { padding: 7px 11px; font-size: 12px; }
 .ytBtns .pill:disabled { opacity: .4; cursor: default; }
-.ytJob { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #1a1c21; }
-.ytJobTitle { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.ytJobs { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; max-height: 40vh; overflow-y: auto; }
+.ytJob { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: #1a1c21; }
+.ytJobHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.ytJobTitle { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.ytJobHead .pill { padding: 6px 10px; font-size: 12px; flex: 0 0 auto; }
+.ytJobHead .pill:disabled { opacity: .4; cursor: default; }
 .ytProgress { height: 8px; margin: 10px 0 8px; }
 .ytJobStatus { min-height: 18px; overflow-wrap: anywhere; }
 .ytJobStatus.ok { color: var(--ok); }
+.ytJobStatus.warn { color: var(--warn); }
 .ytJobStatus.bad { color: var(--bad); }
-.ytJobActions { display: flex; gap: 8px; margin-top: 8px; }
-.ytJobActions:empty { margin-top: 0; }

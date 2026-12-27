@@ -206,13 +206,8 @@
       <select id="ytFmt"><option value="m4a">M4A (AAC)</option><option value="mp3">MP3</option></select>
     </div>
     <div id="ytResults" class="ytResults"></div>
-    <div id="ytJob" class="ytJob hidden">
-      <div id="ytJobTitle" class="ytJobTitle"></div>
-      <div class="progress ytProgress"><div id="ytBar"></div></div>
-      <div id="ytJobStatus" class="muted small ytJobStatus"></div>
-      <div class="ytJobActions"><button id="ytCancel" class="pill hidden" type="button">Cancel</button></div>
-    </div>
-    <p class="hint">Add converts to audio and uploads it into Songs, where it plays in sync like any upload. Keep this page open until it finishes.</p>
+    <div id="ytJobs" class="ytJobs"></div>
+    <p class="hint">You can start several videos at once — TorBox fetches them in parallel, conversions run up to 3 at a time, and each one is added to Songs automatically when it finishes. You can close this sheet while they run; the <b>+ YouTube</b> button shows how many are still working. Failed fetches retry automatically up to 3 times.</p>
   </div>
 </div>
 <script src="/qrcode.js"></script>

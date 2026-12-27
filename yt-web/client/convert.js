@@ -30,7 +30,9 @@ const FORMATS = {
   mp3: { ext: "mp3", mime: "audio/mpeg", label: "MP3", video: false },
 };
 
-let active = null;
+const active = new Set(); // concurrent Conversion runs (each has its own id + cancel())
+const activeTemps = new Set(); // OPFS temp file names still owned by a live/unsaved result
+const encoderPromises = {};
 let mp3Registered = false;
 let aacRegistered = false;
 let opfsProbe = null;
@@ -60,23 +62,28 @@ function opfsAvailable() {
 }
 
 async function ensureEncoders(format) {
-  if (format === "mp3") {
-    if (!(await canEncodeAudio("mp3")) && !mp3Registered) {
-      registerMp3Encoder();
-      mp3Registered = true;
-    }
+  if (!encoderPromises[format]) {
+    encoderPromises[format] = (async () => {
+      if (format === "mp3") {
+        if (!(await canEncodeAudio("mp3")) && !mp3Registered) {
+          registerMp3Encoder();
+          mp3Registered = true;
+        }
+      }
+      if (format === "m4a" || format === "mp4") {
+        if (!(await canEncodeAudio("aac")) && !aacRegistered) {
+          registerAacEncoder();
+          aacRegistered = true;
+        }
+      }
+      if (format === "mp4") {
+        if (!(await canEncodeVideo("avc"))) {
+          throw new Error("This browser can't encode H.264 video. Try Safari (iOS 26+) or Chrome/Edge on a computer.");
+        }
+      }
+    })().catch((e) => { delete encoderPromises[format]; throw e; });
   }
-  if (format === "m4a" || format === "mp4") {
-    if (!(await canEncodeAudio("aac")) && !aacRegistered) {
-      registerAacEncoder();
-      aacRegistered = true;
-    }
-  }
-  if (format === "mp4") {
-    if (!(await canEncodeVideo("avc"))) {
-      throw new Error("This browser can't encode H.264 video. Try Safari (iOS 26+) or Chrome/Edge on a computer.");
-    }
-  }
+  return encoderPromises[format];
 }
 
 // Returns { filename, size, blobUrl?, cleanup? }. If `writable` is given (from
@@ -88,7 +95,6 @@ async function run(opts) {
   var format = opts.format;
   var f = FORMATS[format];
   if (!f) throw new Error("Unknown format");
-  if (active) throw new Error("A conversion is already running");
   await ensureEncoders(format);
 
   var input = new Input({
@@ -103,6 +109,7 @@ async function run(opts) {
   var target = null;
   var blobUrl = null;
   var latestBytes = 0;
+  var ctx = null;
 
   try {
     if (!(await input.canRead())) throw new Error("Could not read the source video (its download link may have expired).");
@@ -121,8 +128,15 @@ async function run(opts) {
         if (typeof filesRoot.keys === "function") {
           try {
             var old = [];
+            var nowMs = Date.now();
             for await (var name of filesRoot.keys()) {
-              if (String(name).indexOf("ytgrab-tmp-") === 0) old.push(name);
+              var nm = String(name);
+              if (nm.indexOf("ytgrab-tmp-") === 0 && !activeTemps.has(nm)) {
+                // Only sweep clearly abandoned temp files; recent finished
+                // results may still be backing an unsaved Save link.
+                var ts = Number(nm.split("-")[2] || 0);
+                if (!ts || nowMs - ts > 6 * 60 * 60 * 1000) old.push(nm);
+              }
             }
             for (var i = 0; i < old.length; i++) {
               try { await filesRoot.removeEntry(old[i]); } catch (e) {}
@@ -131,6 +145,7 @@ async function run(opts) {
         }
         var tmpName = "ytgrab-tmp-" + Date.now() + "-" + Math.floor(Math.random() * 1e6) + "." + f.ext;
         opfsHandle = await filesRoot.getFileHandle(tmpName, { create: true });
+        activeTemps.add(tmpName);
         streamWritable = await opfsHandle.createWritable();
       } else if (f.video) {
         throw new Error("This browser can't stream the converted MP4 to disk. Use Chrome/Edge/Safari to convert video.");
@@ -175,11 +190,18 @@ async function run(opts) {
         try { opts.onProgress(p, latestBytes); } catch (e) {}
       }
     };
-    active = {
+    ctx = opts.id !== undefined ? {
+      id: opts.id,
+      cancel: function () {
+        try { return conversion.cancel(); } catch (e) { return Promise.resolve(); }
+      },
+    } : {
+      id: null,
       cancel: function () {
         try { return conversion.cancel(); } catch (e) { return Promise.resolve(); }
       },
     };
+    active.add(ctx);
     await conversion.execute();
 
     var filename = opts.filename || ("output." + f.ext);
@@ -198,6 +220,7 @@ async function run(opts) {
       result.cleanup = function () {
         try { URL.revokeObjectURL(blobUrl); } catch (e) {}
         try { filesRoot.removeEntry(opfsHandle.name); } catch (e) {}
+        activeTemps.delete(opfsHandle.name);
       };
     } else if (output.target === target && !streamWritable && target.buffer) {
       var buf = target.buffer;
@@ -212,20 +235,23 @@ async function run(opts) {
     return result;
   } catch (e) {
     try { if (opfsHandle && filesRoot) await filesRoot.removeEntry(opfsHandle.name); } catch (e2) {}
+    if (opfsHandle) activeTemps.delete(opfsHandle.name);
     try {
       if (output && output.state !== "finalized" && output.state !== "canceled") await output.cancel();
     } catch (e2) {}
     try { if (callerWritable && callerWritable.abort) await callerWritable.abort(); } catch (e2) {}
     throw e;
   } finally {
-    active = null;
+    if (ctx) active.delete(ctx);
     try { input.dispose(); } catch (e) {}
   }
 }
 
-async function cancel() {
-  if (active) {
-    try { await active.cancel(); } catch (e) {}
+async function cancel(id) {
+  for (var ctx of Array.from(active)) {
+    if (id === undefined || ctx.id === id) {
+      try { await ctx.cancel(); } catch (e) {}
+    }
   }
 }
 

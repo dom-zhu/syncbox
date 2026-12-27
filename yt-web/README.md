@@ -97,6 +97,8 @@ Worker stays a dumb pipe:
   `application/octet-stream` (and the page no longer auto-clicks Save) so Safari
   downloads the audio instead of opening it in an inline audio player. Works
   without the PWA cookie because the input URL is signed.
+- **Multiple at once**: search results stay visible so several jobs can be queued; each gets its own card with progress, format select, Download/Convert, Copy/Share and Remove. Conversions run up to 3 at a time, each card has its own progress/Save panel. Transient TorBox, network, or conversion failures retry automatically up to 3 times; cancelling a job stops its conversion and deletes the TorBox download.
+- **Logging**: Workers Logs is enabled in `wrangler.toml` (Workers Free: 0.5 GB/day, 7-day retention). Failures log as `ytgrab-create-failed`, `ytgrab-job-failed`, `ytgrab-job-poll-failed`, `ytgrab-file-*`; view with `npx wrangler tail ytgrab -c yt-web/wrangler.toml` or Cloudflare dashboard → Logs.
 - **Limits**: Safari 26+/Chrome/Edge. MP4 requires the browser to decode the
   source video codec (TorBox usually returns AV1 or VP9) and encode H.264:
   AV1 works on newer iPhones (A17 Pro+) and desktop Chrome; older iPhones may

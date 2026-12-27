@@ -3,3 +3,5 @@ node_modules/
 src/assets.js
 .dev.vars
 *.log
+public/convert.js
+yt-web/public/assets/

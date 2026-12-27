@@ -1,6 +1,6 @@
 # SyncBox
 
-Play music on everyone's phone at the same moment. Start a room, share its 4-digit code (or the QR code), and everyone who joins hears the same thing. Anyone in the room can upload songs, add YouTube links, play, pause, seek, skip, and change the master volume.
+Play music on everyone's phone at the same moment. Start a room, share its 4-digit code (or the QR code), and everyone who joins hears the same thing. Anyone in the room can upload songs, add YouTube songs, play, pause, seek, skip, and change the master volume.
 
 Runs within Cloudflare's free allowances: one Worker, a Durable Object per room, one more that keeps track of codes and storage, and R2 (song files).
 
@@ -13,7 +13,7 @@ Runs within Cloudflare's free allowances: one Worker, a Durable Object per room,
 - **Stereo split**: some phones play the left channel, some the right. Each phone shows which side of the room it belongs on.
 - **Screen-off playback**: the next song is queued on the audio clock in advance, so it starts on time even when a phone is locked (iOS 17.5+).
 - **Self-healing**: reconnects dead connections, restarts stalled audio, and a "Fix sound" button rebuilds the audio engine (with a chime so you can hear it works).
-- **YouTube links** via YouTube's official embedded player: each phone lines up silently while paused, then starts at the same moment, learns its own start delay, and locks in (no mid-song jumping). Ads are not blocked.
+- **YouTube songs**: tap **+ YouTube**, search or paste a link, pick M4A or MP3, and press **Add**. TorBox fetches the video, this phone converts it to audio in the browser (Mediabunny + WebCodecs, streamed, no server CPU), and uploads it into the room's songs — so it syncs like any other upload, shows up in the song list, and can be shared to other rooms. **Save** converts and downloads the audio file to the device instead. Needs a `TORBOX_TOKEN` secret on the Worker; older YouTube tracks saved as embeds still play. The related standalone **YT Grab** page lives in `yt-web/` (see `yt-web/README.md`).
 - **Big uploads**: songs up to 100 MB, sent and stored as 20 MB pieces.
 - **Master volume** shared by every phone, plus a per-phone delay fix for Bluetooth speakers.
 - **Admin page** at `/admin`: see every room, who is in it and what's stored; close or pause rooms, remove people, and delete songs or add them to other rooms, one or many at a time.
@@ -25,6 +25,13 @@ Set a password as a secret on the Worker, and never in this repo:
 ```sh
 npx wrangler secret put ADMIN_PASSWORD
 ```
+
+YouTube songs also need a TorBox API token secret (get one from TorBox → Settings → API):
+
+```sh
+npx wrangler secret put TORBOX_TOKEN
+```
+Without it, `+ YouTube` shows an error and everything else keeps working.
 
 Without it the admin page is off. Wrong passwords are limited to 5 per connection and 10 in total every 15 minutes, but pick a long one anyway. Signing in lasts 30 days; changing the password signs everyone out.
 
@@ -40,8 +47,11 @@ Closing a room sends everyone out, deletes the songs no other room uses, and fre
 public/          the page: index.html, style.css, app.js (sync logic and UI),
                  longplay.js (long songs), qrcode.js (QR library, MIT);
                  admin.html, admin.css, admin.js (the admin page)
-src/index.js     Worker: API routes, the Room and Directory Durable Objects, song storage
-build.mjs        bundles public/* into src/assets.js (served by the Worker)
+src/index.js     Worker: API routes, the Room and Directory Durable Objects, song storage,
+                 YouTube search/metadata and TorBox download proxy
+build.mjs        bundles public/* and yt-web/client/convert.js into src/assets.js/
+                 public/convert.js (served by the Worker)
+yt-web/          standalone YT Grab Worker (search, TorBox downloads, converter UI)
 wrangler.toml    Cloudflare config (Durable Object + R2 bindings)
 ```
 

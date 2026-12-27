@@ -1,6 +1,16 @@
 {
   "name": "cf-test-site",
   "private": true,
-  "scripts": { "build": "node build.mjs", "dev": "node build.mjs && wrangler dev", "deploy": "node build.mjs && wrangler deploy" },
-  "devDependencies": { "wrangler": "^4" }
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "node build.mjs && wrangler dev",
+    "deploy": "node build.mjs && wrangler deploy",
+    "build:ytgrab": "node yt-web/build.mjs"
+  },
+  "devDependencies": {
+    "@mediabunny/aac-encoder": "^1.66.8",
+    "@mediabunny/mp3-encoder": "^1.66.8",
+    "mediabunny": "^1.66.8",
+    "wrangler": "^4"
+  }
 }

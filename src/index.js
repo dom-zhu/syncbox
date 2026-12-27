@@ -16,6 +16,14 @@ const LOAD_LEAD_MS = 1500; // a bit more when switching songs (phones need to de
 const YT_LEAD_MS = 2500;   // YouTube: phones pause, jump and load the spot first, then all press play together
 const YT_LOAD_LEAD_MS = 3500;
 
+// YouTube search, metadata and TorBox Web Downloads. The Worker only makes small
+// JSON calls; the browser streams the WebM, converts it to audio and uploads it
+// into the room like a normal song.
+const TB_BASE = "https://api.torbox.app/v1/api";
+const YT_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
+const INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+const INNERTUBE_MWEB_VERSION = "2.20261222.00.00";
+
 const json = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
 
@@ -639,25 +647,112 @@ export default {
       return json({ id });
     }
 
-    if (url.pathname === "/api/youtube" && request.method === "POST") {
-      let body = {};
-      try { body = await request.json(); } catch {}
-      const videoId = parseYouTubeId(String(body.url || ""));
-      if (!videoId) return json({ error: "That doesn't look like a YouTube link" }, 400);
-      const room = await findRoom(env, body.room);
-      if (!room) return noRoom();
-      let name = "YouTube video";
-      let author = "";
+    // ---- YouTube: search, metadata, TorBox download jobs and file proxy ----
+    if (url.pathname === "/api/youtube/search" && request.method === "GET") {
+      const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
+      if (!q) return json({ error: "Type something to search for" }, 400);
       try {
-        const r = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent("https://www.youtube.com/watch?v=" + videoId)}`);
-        if (r.status === 401 || r.status === 403) return json({ error: "The owner of this video doesn't allow it to be played outside YouTube" }, 400);
-        if (r.status === 404 || r.status === 400) return json({ error: "Couldn't find that video (it may be private or deleted)" }, 400);
-        if (r.ok) { const o = await r.json(); name = String(o.title || name).slice(0, 120); author = String(o.author_name || "").slice(0, 60); }
-      } catch {}
-      const by = String(body.by || "").slice(0, 24);
-      const added = await room.stub.addTracks([{ id: "yt-" + crypto.randomUUID().slice(0, 12), kind: "youtube", videoId, name, author, by, duration: 0 }]);
-      if (added === null) return noRoom();
+        const out = await searchYouTube(q);
+        if (out.visitor) saveVisitor(out.visitor);
+        return json({ results: out.results });
+      } catch (e) { return json({ error: "Search failed: " + e.message }, 502); }
+    }
+    if (url.pathname === "/api/youtube/meta" && request.method === "GET") {
+      const id = url.searchParams.get("id") || "";
+      if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return json({ error: "Bad video id" }, 400);
+      try { return json(await ytMetaCached(id)); }
+      catch (e) { return json({ error: "Metadata failed: " + e.message }, 502); }
+    }
+    if (url.pathname === "/api/youtube/job" && request.method === "POST") {
+      if (!env.TORBOX_TOKEN) return json({ error: "YouTube downloads aren't set up on this server" }, 503);
+      let b = {};
+      try { b = await request.json(); } catch {}
+      const yt = parseYouTube(String(b.url || b.videoId || ""));
+      if (!yt) return json({ error: "That doesn't look like a YouTube link" }, 400);
+      if (b.room && !(await findRoom(env, String(b.room)))) return noRoom();
+      try {
+        const form = new FormData();
+        form.set("link", yt.url);
+        const created = await torbox(env.TORBOX_TOKEN, "/webdl/createwebdownload", { method: "POST", body: form });
+        const id = created.data?.webdownload_id;
+        if (!id) return json({ error: "TorBox didn't return a download id" }, 502);
+        ytJobs.set(id, Date.now());
+        if (ytJobs.size > 500) ytJobs.delete(ytJobs.keys().next().value);
+        return json({ id, cached: /cached/i.test(created.detail || ""), videoId: yt.id });
+      } catch (e) { return json({ error: "TorBox couldn't fetch that video: " + e.message }, 502); }
+    }
+    if (url.pathname === "/api/youtube/job" && request.method === "GET") {
+      if (!env.TORBOX_TOKEN) return json({ error: "YouTube downloads aren't set up on this server" }, 503);
+      const id = Number(url.searchParams.get("id"));
+      if (!Number.isInteger(id) || id <= 0) return json({ error: "Bad job id" }, 400);
+      let item;
+      try {
+        const d = await torbox(env.TORBOX_TOKEN, `/webdl/myitem?id=${id}&bypass_cache=true&files=true`);
+        item = d.data;
+      } catch (e) {
+        // A brand-new download can briefly be missing from TorBox's lookup; keep polling.
+        if (/no web downloads found/i.test(e.message) && Date.now() - (ytJobs.get(id) || 0) < 60000) {
+          return json({ status: "working", title: "", size: 0, speed: 0, eta: 0 });
+        }
+        return json({ error: "TorBox: " + e.message }, 502);
+      }
+      if (!item) {
+        if (Date.now() - (ytJobs.get(id) || 0) < 60000) return json({ status: "working", title: "", size: 0, speed: 0, eta: 0 });
+        return json({ error: "No such download" }, 404);
+      }
+      const state = String(item.download_state || "").toLowerCase();
+      if (/error|failed|missing/.test(state)) return json({ status: "error", error: item.error || state, title: item.name });
+      const files = item.files || [];
+      if (files.length && (state === "cached" || state === "completed" || item.download_present || item.download_finished)) {
+        const file = files.find((f) => /^(video|audio)\//.test(f.mimetype || "")) || files[0];
+        return json({
+          status: "ready", title: item.name || file.name || "Video",
+          filename: file.short_name || file.name || item.name || "video.webm",
+          size: file.size || item.size || 0, mimetype: file.mimetype || "",
+          path: "/api/youtube/file?id=" + id,
+        });
+      }
+      return json({ status: state || "working", title: item.name || "", size: item.size || 0, speed: item.download_speed || 0, eta: item.eta || 0 });
+    }
+    if (url.pathname === "/api/youtube/job" && request.method === "DELETE") {
+      if (!env.TORBOX_TOKEN) return json({ error: "YouTube downloads aren't set up on this server" }, 503);
+      const id = Number(url.searchParams.get("id"));
+      if (!Number.isInteger(id) || id <= 0) return json({ error: "Bad job id" }, 400);
+      try {
+        await torbox(env.TORBOX_TOKEN, "/webdl/controlwebdownload", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ operation: "delete", webdl_id: id }),
+        });
+      } catch (e) { /* may already be gone */ }
+      ytLinks.delete(id);
+      ytJobs.delete(id);
       return json({ ok: true });
+    }
+    if (url.pathname === "/api/youtube/file" && (request.method === "GET" || request.method === "HEAD")) {
+      if (!env.TORBOX_TOKEN) return json({ error: "YouTube downloads aren't set up on this server" }, 503);
+      const id = Number(url.searchParams.get("id"));
+      if (!Number.isInteger(id) || id <= 0) return json({ error: "Bad job id" }, 400);
+      let rec;
+      try { rec = await resolveYtFile(env.TORBOX_TOKEN, id); }
+      catch (e) { return json({ error: (e.status === 404 ? "" : "TorBox: ") + e.message }, e.status === 404 ? 404 : 502); }
+      const range = request.headers.get("range");
+      const tryFetch = (link) => fetch(link, { method: request.method, headers: range ? { range } : {}, redirect: "follow" });
+      let up;
+      try {
+        up = await tryFetch(rec.link);
+        if (up.status === 403 || up.status === 404 || up.status === 410) {
+          rec = await resolveYtFile(env.TORBOX_TOKEN, id, true);
+          up = await tryFetch(rec.link);
+        }
+      } catch (e) { return json({ error: "Could not reach the file: " + e.message }, 502); }
+      if (!up.ok && up.status !== 206) return json({ error: "TorBox file server returned HTTP " + up.status }, 502);
+      const out = new Headers();
+      out.set("content-type", "application/octet-stream");
+      out.set("content-disposition", `attachment; filename="${String(rec.name).replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(rec.name)}`);
+      out.set("cache-control", "private, no-store");
+      out.set("accept-ranges", up.headers.get("accept-ranges") || "bytes");
+      for (const h of ["content-length", "content-range"]) { const v = up.headers.get(h); if (v) out.set(h, v); }
+      return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: out });
     }
 
     const song = url.pathname.match(/^\/api\/song\/([0-9a-f-]{36})$/);
@@ -787,9 +882,9 @@ async function admin(request, env, url) {
   return reply({ error: "Not found" }, 404);
 }
 
-function parseYouTubeId(text) {
-  text = text.trim();
-  if (/^[A-Za-z0-9_-]{11}$/.test(text)) return text;
+function parseYouTube(text) {
+  text = String(text || "").trim();
+  if (/^[A-Za-z0-9_-]{11}$/.test(text)) return { id: text, url: "https://www.youtube.com/watch?v=" + text };
   let u;
   try { u = new URL(text.startsWith("http") ? text : "https://" + text); } catch { return null; }
   const host = u.hostname.replace(/^www\.|^m\.|^music\./, "");
@@ -797,10 +892,151 @@ function parseYouTubeId(text) {
   if (host === "youtu.be") id = u.pathname.slice(1).split("/")[0];
   else if (host === "youtube.com" || host === "youtube-nocookie.com") {
     if (u.pathname === "/watch") id = u.searchParams.get("v");
-    else {
-      const m = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([^/?#]+)/);
-      if (m) id = m[1];
-    }
+    else { const m = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([^/?#]+)/); if (m) id = m[1]; }
   }
-  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+  return { id, url: "https://www.youtube.com/watch?v=" + id };
+}
+
+async function torbox(token, path, opts = {}) {
+  const r = await fetch(TB_BASE + path, {
+    ...opts,
+    headers: { authorization: "Bearer " + token, ...(opts.headers || {}) },
+    signal: AbortSignal.timeout(30000),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.success === false) {
+    const err = new Error(String(d.detail || d.error || "TorBox HTTP " + r.status).slice(0, 300));
+    err.http = r.status;
+    throw err;
+  }
+  return d;
+}
+
+async function torboxLink(token, webdlId, fileId) {
+  const d = await torbox(token, `/webdl/requestdl?token=${encodeURIComponent(token)}&web_id=${webdlId}&file_id=${fileId}`);
+  const link = typeof d.data === "string" ? d.data : d.data?.url;
+  if (!link) throw new Error("TorBox returned no download link");
+  return link;
+}
+
+// Cache the TorBox CDN link so Range requests (browser download / client-side
+// conversion) don't re-ask TorBox for every chunk. Links are valid 3h.
+const ytLinks = new Map();
+const ytJobs = new Map(); // webdl id -> when this isolate created it
+async function resolveYtFile(token, id, fresh = false) {
+  const hit = !fresh && ytLinks.get(id);
+  if (hit && Date.now() - hit.at < 60 * 60 * 1000) return hit;
+  const d = await torbox(token, `/webdl/myitem?id=${id}&bypass_cache=true&files=true`);
+  const item = d.data;
+  const files = item?.files || [];
+  const file = files.find((f) => /^(video|audio)\//.test(f.mimetype || "")) || files[0];
+  if (!file) { const err = new Error("TorBox has no file for this download"); err.status = 404; throw err; }
+  const link = await torboxLink(token, id, file.id);
+  const rec = { at: Date.now(), name: file.short_name || file.name || item?.name || "video-" + id + ".webm", link };
+  ytLinks.set(id, rec);
+  if (ytLinks.size > 200) ytLinks.delete(ytLinks.keys().next().value);
+  return rec;
+}
+
+function ytJsonString(s) { try { return JSON.parse('"' + s + '"'); } catch { return s; } }
+
+function extractVisitor(page) {
+  const m = String(page || "").match(/"visitorData":"((?:[^"\\]|\\.)*)"/);
+  if (!m) return "";
+  return ytJsonString(m[1]);
+}
+
+let ytVisitorMem = "";
+let ytVisitorInFlight = null;
+function saveVisitor(v) { if (v) ytVisitorMem = v; }
+async function freshVisitor() {
+  const r = await fetch("https://www.youtube.com/?hl=en&gl=US", {
+    headers: { "user-agent": YT_UA, "accept-language": "en-US,en;q=0.9" },
+    signal: AbortSignal.timeout(15000),
+  });
+  const v = extractVisitor(await r.text());
+  if (v) ytVisitorMem = v;
+  return v;
+}
+async function getVisitor() {
+  if (ytVisitorMem) return ytVisitorMem;
+  if (!ytVisitorInFlight) ytVisitorInFlight = freshVisitor().finally(() => { ytVisitorInFlight = null; });
+  return await ytVisitorInFlight;
+}
+
+// Search YouTube: scrape the public results page and read the videoRenderer entries.
+async function searchYouTube(q) {
+  const u = "https://www.youtube.com/results?" + new URLSearchParams({ search_query: q, hl: "en", gl: "US", sp: "EgIQAQ==" });
+  const r = await fetch(u, {
+    headers: { "user-agent": YT_UA, "accept-language": "en-US,en;q=0.9" },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error("YouTube search returned HTTP " + r.status);
+  const page = await r.text();
+  const out = [], seen = new Set();
+  const dec = (s) => { try { return JSON.parse('"' + s + '"'); } catch { return s; } };
+  const re = /"videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})"/g;
+  let m;
+  while ((m = re.exec(page)) && out.length < 12) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const chunk = page.slice(m.index, m.index + 8000);
+    const grab = (r2) => { const x = chunk.match(r2); return x ? dec(x[1]) : ""; };
+    out.push({
+      id,
+      title: grab(/"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/) || grab(/"title":\{"simpleText":"((?:[^"\\]|\\.)*)"/),
+      author: grab(/"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/),
+      duration: grab(/"lengthText":\{[\s\S]{0,200}?"simpleText":"([^"]+)"/),
+      views: grab(/"viewCountText":\{"simpleText":"([^"]+)"/),
+      published: grab(/"publishedTimeText":\{"simpleText":"([^"]+)"/),
+    });
+  }
+  return { results: out, visitor: extractVisitor(page) };
+}
+
+function toIsoDate(s) {
+  s = String(s || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (!s) return "";
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+}
+
+// Exact upload date, view count and title. Datacenter IPs get a bot gate on
+// /watch and the player endpoint, but innertube's `next` endpoint still works.
+async function videoMeta(id) {
+  const errors = [];
+  const ytNext = async (visitor) => {
+    const client = { clientName: "WEB", clientVersion: INNERTUBE_MWEB_VERSION, hl: "en", gl: "US" };
+    if (visitor) client.visitorData = visitor;
+    const r = await fetch("https://www.youtube.com/youtubei/v1/next?key=" + INNERTUBE_KEY + "&prettyPrint=false", {
+      method: "POST",
+      headers: { "content-type": "application/json", "user-agent": YT_UA, ...(visitor ? { "x-goog-visitor-id": visitor } : {}) },
+      body: JSON.stringify({ context: { client }, videoId: id }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const t = await r.text();
+    const pick = (re) => { const m = t.match(re); return m ? m[1] : ""; };
+    const raw = pick(/"publishDate":\{"simpleText":"([^"]+)"/) || pick(/"dateText":\{"simpleText":"([^"]+)"/) || pick(/"publishDate":"([^"]+)"/);
+    const views = pick(/"viewCount":"(\d+)"/) || pick(/"viewCount":\{"simpleText":"([\d,]+)/) || pick(/"views":\{"simpleText":"([\d,]+)/);
+    const title = ytJsonString(pick(/"videoPrimaryInfoRenderer":\{"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/)) || ytJsonString(pick(/"playerOverlayVideoDetailsRenderer":\{"title":\{"simpleText":"((?:[^"\\]|\\.)*)"/));
+    const author = ytJsonString(pick(/"videoOwnerRenderer":\{[\s\S]{0,2000}?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/)) || ytJsonString(pick(/"ownerText":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"/));
+    if (!raw && !views) throw new Error("next " + r.status + " " + (t.match(/"status":"([A-Z_]+)"/) || [])[1]);
+    return { uploadDate: toIsoDate(raw), views: views.replace(/[^\d]/g, ""), title, author };
+  };
+  try { return await ytNext(await getVisitor()); } catch (e) { errors.push(e.message); }
+  try { ytVisitorMem = ""; return await ytNext(await freshVisitor()); } catch (e) { errors.push(e.message); }
+  throw new Error(errors.join("; "));
+}
+
+const ytMetaCache = new Map();
+async function ytMetaCached(id) {
+  const hit = ytMetaCache.get(id);
+  if (hit && Date.now() - hit.at < 7 * 864e5) return hit.m;
+  const m = await videoMeta(id);
+  if (ytMetaCache.size > 500) ytMetaCache.delete(ytMetaCache.keys().next().value);
+  ytMetaCache.set(id, { at: Date.now(), m });
+  return m;
 }

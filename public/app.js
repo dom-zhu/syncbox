@@ -1192,27 +1192,6 @@
   $("#inviteClose").onclick = () => $("#invite").classList.add("hidden");
   $("#invite").onclick = (e) => { if (e.target.id === "invite") $("#invite").classList.add("hidden"); };
 
-  // YouTube links
-  $("#ytAddBtn").onclick = () => {
-    $("#ytForm").classList.toggle("hidden");
-    if (!$("#ytForm").classList.contains("hidden")) $("#ytUrl").focus();
-  };
-  async function addYouTube() {
-    const url = $("#ytUrl").value.trim();
-    if (!url) return;
-    const btn = $("#ytSubmit");
-    btn.disabled = true; btn.textContent = "Adding…";
-    try {
-      const r = await fetch("/api/youtube", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ room, url, by: myName }) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) alert(j.error || "Couldn't add that link");
-      else { $("#ytUrl").value = ""; $("#ytForm").classList.add("hidden"); }
-    } catch { alert("Couldn't add that link — check your connection."); }
-    btn.disabled = false; btn.textContent = "Add";
-  }
-  $("#ytSubmit").onclick = addYouTube;
-  $("#ytUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") addYouTube(); });
-
   // Upload (big files go up in 20 MB pieces)
   const roomUsed = () => (state ? state.tracks.reduce((a, t) => a + (t.size || 0), 0) : 0);
   const mb = (b) => b >= 1e9 ? (b / 1e9).toFixed(1).replace(".0", "") + " GB" : (b / 1e6 >= 100 ? Math.round(b / 1e6) : (b / 1e6).toFixed(1)) + " MB";
@@ -1245,46 +1224,322 @@
       a.src = url;
     });
   }
+  async function uploadSong(f, opts = {}) {
+    const bad = (m) => { const e = new Error(m); e.preflight = true; return e; };
+    if (f.size > MAX_BYTES) throw bad(`That file is ${mb(f.size)}. Songs can be up to 100 MB — try an MP3 or M4A version.`);
+    await refreshStorage();
+    if (allUsed + f.size > STORAGE_CAP) throw bad(`Not enough storage left (${mb(Math.max(0, STORAGE_CAP - allUsed))} free across all rooms). Remove some songs first.`);
+    const name = (opts.name || f.name.replace(/\.[^.]+$/, "")).slice(0, 120);
+    const type = opts.type || f.type || "audio/mpeg";
+    const id = opts.id || (crypto.randomUUID ? crypto.randomUUID()
+      : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)));
+    const n = Math.ceil(f.size / CHUNK);
+    const length = readLength(f);
+    const onProgress = opts.onProgress || (() => {});
+    onProgress(0, f.size);
+    for (let i = 0; i < n; i++) {
+      const piece = f.slice(i * CHUNK, Math.min(f.size, (i + 1) * CHUNK));
+      const url = `/api/upload/chunk?room=${room}&id=${id}&i=${i}&n=${n}&size=${f.size}&type=${encodeURIComponent(type)}`;
+      for (let attempt = 1; ; attempt++) {
+        try { await putPiece(url, piece, type, (loaded) => onProgress(i * CHUNK + loaded, f.size)); break; }
+        catch (err) { if (err.fatal || attempt >= 3) throw err; await sleep(1500 * attempt); }
+      }
+    }
+    const r = await fetch("/api/upload/done", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "upload didn't finish");
+    if (!raw.has(id)) raw.set(id, f.arrayBuffer()); // no need to download what we just sent
+    return { id, name, size: f.size, type };
+  }
   $("#file").onchange = async (e) => {
     const f = e.target.files[0];
     e.target.value = "";
     if (!f) return;
-    if (f.size > MAX_BYTES) { alert(`That file is ${mb(f.size)}. Songs can be up to 100 MB — try an MP3 or M4A version.`); return; }
-    await refreshStorage();
-    if (allUsed + f.size > STORAGE_CAP) { alert(`Not enough storage left (${mb(Math.max(0, STORAGE_CAP - allUsed))} free across all rooms). Remove some songs first.`); return; }
     const name = f.name.replace(/\.[^.]+$/, "");
-    const type = f.type || "audio/mpeg";
-    const id = crypto.randomUUID ? crypto.randomUUID()
-      : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
-    const n = Math.ceil(f.size / CHUNK);
-    const length = readLength(f);
     const bar = $("#progress");
+    let shown = false;
     const setBar = (done) => {
+      if (!shown) { shown = true; bar.classList.remove("hidden"); }
       bar.querySelector("div").style.width = Math.round((done / f.size) * 100) + "%";
       bar.querySelector("span").textContent = `Uploading ${name} — ${mb(done)} of ${mb(f.size)}`;
     };
-    bar.classList.remove("hidden");
-    setBar(0);
     try {
-      for (let i = 0; i < n; i++) {
-        const piece = f.slice(i * CHUNK, Math.min(f.size, (i + 1) * CHUNK));
-        const url = `/api/upload/chunk?room=${room}&id=${id}&i=${i}&n=${n}&size=${f.size}&type=${encodeURIComponent(type)}`;
-        for (let attempt = 1; ; attempt++) {
-          try { await putPiece(url, piece, type, (loaded) => setBar(i * CHUNK + loaded)); break; }
-          catch (err) { if (err.fatal || attempt >= 3) throw err; await sleep(1500 * attempt); }
-        }
-      }
-      const r = await fetch("/api/upload/done", {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || "upload didn't finish");
-      if (!raw.has(id)) raw.set(id, f.arrayBuffer()); // no need to download what we just sent
+      await uploadSong(f, { onProgress: setBar });
     } catch (err) {
-      alert("Upload failed: " + err.message);
+      alert(err.preflight ? err.message : "Upload failed: " + err.message);
     }
     bar.classList.add("hidden");
+  };
+
+  // YouTube: search/paste → TorBox download → client-side audio conversion →
+  // upload into the room's song list (or save the audio file to this device).
+  const YT_FMT = { m4a: { ext: "m4a", mime: "audio/mp4", label: "M4A" }, mp3: { ext: "mp3", mime: "audio/mpeg", label: "MP3" } };
+  let ytLibPromise = null;
+  function ensureYtConvertLib() {
+    if (window.YTConvert) return Promise.resolve(window.YTConvert);
+    if (!ytLibPromise) {
+      ytLibPromise = new Promise((res, rej) => {
+        const s = document.createElement("script");
+        s.src = "/convert.js";
+        s.onload = () => window.YTConvert ? res(window.YTConvert) : rej(new Error("converter didn't load"));
+        s.onerror = () => rej(new Error("converter didn't load"));
+        document.head.appendChild(s);
+      });
+    }
+    return ytLibPromise;
+  }
+  function ytParseId(text) {
+    text = String(text || "").trim();
+    if (/^[A-Za-z0-9_-]{11}$/.test(text)) return text;
+    try {
+      const u = new URL(/^https?:\/\//i.test(text) ? text : "https://" + text);
+      const host = u.hostname.replace(/^www\.|^m\.|^music\./, "");
+      let id = "";
+      if (host === "youtu.be") id = u.pathname.slice(1).split("/")[0];
+      else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+        if (u.pathname === "/watch") id = u.searchParams.get("v") || "";
+        else { const m = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([^/?#]+)/); if (m) id = m[1]; }
+      }
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    } catch { return null; }
+  }
+  const ytLooksLikeLink = (s) => /^https?:\/\//i.test(s) || /(?:youtube\.com|youtu\.be)\//i.test(s) || /^[A-Za-z0-9_-]{11}$/.test(s);
+  const fmtYtViews = (n) => {
+    n = Number(String(n || "").replace(/[^\d]/g, ""));
+    if (!n) return "";
+    if (n >= 1e9) return (n / 1e9).toFixed(1).replace(".0", "") + "B views";
+    if (n >= 1e6) return (n / 1e6).toFixed(1).replace(".0", "") + "M views";
+    if (n >= 1e3) return (n / 1e3).toFixed(1).replace(".0", "") + "K views";
+    return n + " views";
+  };
+  const fmtYtDate = (iso) => {
+    if (!iso) return "";
+    const d = new Date(iso + "T00:00:00Z");
+    return isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+  };
+  let ytResults = [], ytBusy = false, ytCancelRequested = false, ytSearchSeq = 0;
+  function ytSetProgress(frac, text, cls) {
+    $("#ytBar").style.width = Math.round(Math.max(0, Math.min(1, frac)) * 100) + "%";
+    const st = $("#ytJobStatus");
+    st.textContent = text || "";
+    st.className = "muted small ytJobStatus" + (cls ? " " + cls : "");
+  }
+  function ytSetJobTitle(title) { $("#ytJobTitle").textContent = title || "YouTube video"; }
+  function ytPaintResults() {
+    const box = $("#ytResults");
+    box.innerHTML = "";
+    for (const item of ytResults) {
+      const row = document.createElement("div");
+      row.className = "ytRes";
+      const img = document.createElement("img");
+      img.loading = "lazy"; img.alt = "";
+      img.src = `https://i.ytimg.com/vi/${item.id}/mqdefault.jpg`;
+      img.onerror = () => { img.style.visibility = "hidden"; };
+      const info = document.createElement("div");
+      info.className = "ytInfo";
+      const title = document.createElement("div");
+      title.className = "ytTitle";
+      title.textContent = item.title || "YouTube video";
+      const meta = document.createElement("div");
+      meta.className = "ytMeta";
+      const bits = [];
+      if (item.author) bits.push(item.author);
+      if (item.uploadDate) bits.push(fmtYtDate(item.uploadDate));
+      else if (item.published) bits.push(item.published);
+      const views = fmtYtViews(item.views);
+      if (views) bits.push(views);
+      if (item.duration) bits.push(item.duration);
+      meta.textContent = bits.join(" · ");
+      info.append(title, meta);
+      const btns = document.createElement("div");
+      btns.className = "ytBtns";
+      const add = document.createElement("button");
+      add.type = "button"; add.className = "pill accent"; add.textContent = "Add";
+      add.title = "Convert to audio and add it to this room";
+      const save = document.createElement("button");
+      save.type = "button"; save.className = "pill"; save.textContent = "Save";
+      save.title = "Convert and save the audio file to this device";
+      add.disabled = save.disabled = ytBusy;
+      add.onclick = () => ytStart(item, "add");
+      save.onclick = () => ytStart(item, "save");
+      btns.append(add, save);
+      row.append(img, info, btns);
+      box.appendChild(row);
+    }
+  }
+  function ytApplyMeta(item, m) {
+    if (!m) return false;
+    let changed = false;
+    if (m.title && item.title !== m.title) { item.title = m.title; changed = true; }
+    if (m.author && item.author !== m.author) { item.author = m.author; changed = true; }
+    if (m.uploadDate && item.uploadDate !== m.uploadDate) { item.uploadDate = m.uploadDate; changed = true; }
+    if (m.views && String(item.views) !== String(m.views)) { item.views = m.views; changed = true; }
+    return changed;
+  }
+  async function ytSearch(q) {
+    q = q.trim();
+    if (!q || ytBusy) return;
+    const seq = ++ytSearchSeq;
+    ytResults = [];
+    $("#ytResults").innerHTML = "";
+    $("#ytJob").classList.add("hidden");
+    try {
+      if (ytLooksLikeLink(q)) {
+        const id = ytParseId(q);
+        if (!id) throw new Error("That doesn't look like a YouTube video link.");
+        ytResults = [{ id, title: "", author: "", duration: "", views: "", published: "", uploadDate: "" }];
+        ytPaintResults();
+        const item = ytResults[0];
+        fetch("/api/youtube/meta?id=" + id).then((r) => r.json()).then((m) => {
+          if (seq !== ytSearchSeq || !m || m.error) return;
+          if (ytApplyMeta(item, m)) ytPaintResults();
+        }).catch(() => {});
+        return;
+      }
+      const r = await fetch("/api/youtube/search?q=" + encodeURIComponent(q));
+      const j = await r.json().catch(() => ({}));
+      if (seq !== ytSearchSeq) return;
+      if (!r.ok) throw new Error(j.error || "Search failed");
+      ytResults = (j.results || []).map((x) => ({ ...x }));
+      if (!ytResults.length) { $("#ytResults").innerHTML = '<p class="muted small">No results.</p>'; return; }
+      ytPaintResults();
+      const queue = [...ytResults];
+      const worker = async () => {
+        while (queue.length) {
+          const item = queue.shift();
+          try {
+            const mr = await fetch("/api/youtube/meta?id=" + item.id);
+            const m = await mr.json().catch(() => ({}));
+            if (seq !== ytSearchSeq) return;
+            if (mr.ok && ytApplyMeta(item, m)) ytPaintResults();
+          } catch {}
+        }
+      };
+      Promise.all(Array.from({ length: 4 }, worker)).catch(() => {});
+    } catch (e) {
+      if (seq === ytSearchSeq) $("#ytResults").innerHTML = `<p class="muted small">${esc(e.message)}</p>`;
+    }
+  }
+  async function ytStart(item, action) {
+    if (ytBusy) return;
+    const fmtKey = $("#ytFmt").value === "mp3" ? "mp3" : "m4a";
+    const fmt = YT_FMT[fmtKey];
+    ytBusy = true; ytCancelRequested = false;
+    ytPaintResults();
+    const jobBox = $("#ytJob"), cancelBtn = $("#ytCancel");
+    jobBox.classList.remove("hidden");
+    cancelBtn.classList.remove("hidden");
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "Cancel";
+    ytSetJobTitle(item.title || "YouTube video");
+    ytSetProgress(0.02, "Starting…");
+    let jobId = null;
+    let converted = null;
+    try {
+      const jr = await fetch("/api/youtube/job", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ videoId: item.id, room, by: myName }),
+      });
+      const j = await jr.json().catch(() => ({}));
+      if (!jr.ok) throw new Error(j.error || "Couldn't start the download");
+      jobId = j.id;
+      ytSetProgress(0.05, j.cached ? "TorBox has it cached — almost ready…" : "TorBox is fetching the video from YouTube…");
+      const started = Date.now();
+      let ready = null;
+      for (;;) {
+        await sleep(j.cached ? 600 : 1500);
+        if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
+        const r = await fetch("/api/youtube/job?id=" + encodeURIComponent(jobId));
+        const s = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(s.error || "Download failed");
+        if (s.status === "ready") { ready = s; break; }
+        if (s.status === "error") throw new Error(s.error || "TorBox couldn't fetch this video");
+        const bits = [String(s.status || "working")];
+        if (s.size) bits.push(mb(s.size));
+        if (s.speed) bits.push((s.speed / 1e6).toFixed(1) + " MB/s");
+        if (s.eta) bits.push("eta " + s.eta + "s");
+        bits.push(Math.round((Date.now() - started) / 1000) + "s");
+        ytSetProgress(0.08, "TorBox: " + bits.join(" · "));
+        if (Date.now() - started > 15 * 60 * 1000) throw new Error("Timed out waiting for TorBox");
+      }
+      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
+      const title = String(ready.title || item.title || "YouTube video").replace(/\s+/g, " ").trim();
+      const base = title.replace(/[\\/:*?"<>|]/g, "_").replace(/\.+$/, "").slice(0, 100) || "YouTube audio";
+      const outName = base + "." + fmt.ext;
+      ytSetJobTitle(title);
+      ytSetProgress(0.1, "Loading converter…");
+      const lib = await ensureYtConvertLib();
+      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
+      let last = 0;
+      converted = await lib.run({
+        url: location.origin + ready.path,
+        format: fmtKey,
+        filename: outName,
+        onProgress: (p, bytes) => {
+          const now = Date.now();
+          if (p < 1 && now - last < 120) return;
+          last = now;
+          ytSetProgress(0.1 + p * 0.55, `Converting to ${fmt.label}… ${Math.round(p * 100)}%` + (bytes ? " · " + mb(bytes) : ""));
+        },
+      });
+      if (ytCancelRequested) throw Object.assign(new Error("cancelled"), { cancelled: true });
+      await fetch("/api/youtube/job?id=" + encodeURIComponent(jobId), { method: "DELETE" }).catch(() => {});
+      jobId = null;
+      if (action === "save") {
+        ytSetProgress(0.68, "Starting download…");
+        const a = document.createElement("a");
+        a.href = converted.blobUrl;
+        a.download = converted.filename || outName;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        ytSetProgress(1, `Saved ${outName} (${mb(converted.size)}) — check your Downloads. It wasn't added to this room.`, "ok");
+      } else {
+        ytSetProgress(0.68, "Uploading to SyncBox…");
+        const up = await uploadSong(converted.file, {
+          name: base,
+          type: fmt.mime,
+          onProgress: (done, total) => ytSetProgress(0.68 + 0.32 * (done / total), `Uploading to SyncBox… ${mb(done)} of ${mb(total)}`),
+        });
+        if (converted.cleanup) converted.cleanup();
+        converted = null;
+        ytSetProgress(1, `Added "${up.name}" to Songs — it plays in sync like any upload.`, "ok");
+      }
+    } catch (e) {
+      if (e.cancelled || ytCancelRequested) ytSetProgress(0, "Cancelled.");
+      else ytSetProgress(0, "Error: " + (e && e.message ? e.message : String(e)), "bad");
+      if (jobId) fetch("/api/youtube/job?id=" + encodeURIComponent(jobId), { method: "DELETE" }).catch(() => {});
+    } finally {
+      ytBusy = false;
+      cancelBtn.classList.add("hidden");
+      ytPaintResults();
+    }
+  }
+  const ytOpen = () => { $("#yt").classList.remove("hidden"); setTimeout(() => $("#ytSearchInput").focus(), 50); };
+  const ytHide = () => { if (ytBusy) return; $("#yt").classList.add("hidden"); };
+  $("#ytAddBtn").onclick = ytOpen;
+  $("#ytClose").onclick = ytHide;
+  $("#yt").onclick = (e) => { if (e.target.id === "yt") ytHide(); };
+  $("#ytSearchForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (ytBusy) return;
+    const q = $("#ytSearchInput").value.trim();
+    if (!q) return;
+    const btn = $("#ytSearchBtn");
+    btn.disabled = true; btn.textContent = "Searching…";
+    try { await ytSearch(q); }
+    finally { btn.disabled = false; btn.textContent = "Search"; }
+  };
+  $("#ytCancel").onclick = () => {
+    if (!ytBusy) return;
+    ytCancelRequested = true;
+    const b = $("#ytCancel");
+    b.disabled = true; b.textContent = "Cancelling…";
+    try { if (window.YTConvert) window.YTConvert.cancel(); } catch {}
   };
 
   // Storage is shared by all rooms, so ask the server for the total when ours changes

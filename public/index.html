@@ -136,10 +136,6 @@
       <label class="pill accent">+ Upload<input id="file" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac" hidden></label>
       </div>
     </div>
-    <div id="ytForm" class="ytForm hidden">
-      <input id="ytUrl" type="url" inputmode="url" placeholder="Paste a YouTube link" autocomplete="off">
-      <button id="ytSubmit" class="pill accent">Add</button>
-    </div>
     <div id="progress" class="progress hidden"><div></div><span></span></div>
     <div id="songsBody">
     <div id="tools" class="tools hidden">
@@ -170,7 +166,7 @@
     <ul id="tracks" class="list"></ul>
     <p id="noMatch" class="muted small hidden">No songs match.</p>
     <p id="storage" class="muted small"></p>
-    <p id="noTracks" class="muted small">No songs yet. Tap Upload to add one from this phone.</p>
+    <p id="noTracks" class="muted small">No songs yet. Tap + Upload or + YouTube to add one.</p>
     </div>
   </section>
 
@@ -193,6 +189,32 @@
     <div id="syncInfo" class="muted small mono"></div>
   </section>
 </main>
+
+<div id="yt" class="overlay dim hidden">
+  <div class="card ytCard">
+    <div class="ytHead">
+      <h2>YouTube</h2>
+      <button id="ytClose" class="pill" type="button">Close</button>
+    </div>
+    <p class="muted small">Search for a song or paste a YouTube link. It's fetched by TorBox, converted to audio in this browser, and added to this room's songs — or saved to this device.</p>
+    <form id="ytSearchForm" class="ytForm" autocomplete="off">
+      <input id="ytSearchInput" type="text" inputmode="search" placeholder="Search YouTube or paste a link" aria-label="Search YouTube or paste a link" autocomplete="off" enterkeyhint="search" required>
+      <button id="ytSearchBtn" class="pill accent" type="submit">Search</button>
+    </form>
+    <div class="ytOpts">
+      <label for="ytFmt" class="muted small">Audio format</label>
+      <select id="ytFmt"><option value="m4a">M4A (AAC)</option><option value="mp3">MP3</option></select>
+    </div>
+    <div id="ytResults" class="ytResults"></div>
+    <div id="ytJob" class="ytJob hidden">
+      <div id="ytJobTitle" class="ytJobTitle"></div>
+      <div class="progress ytProgress"><div id="ytBar"></div></div>
+      <div id="ytJobStatus" class="muted small ytJobStatus"></div>
+      <div class="ytJobActions"><button id="ytCancel" class="pill hidden" type="button">Cancel</button></div>
+    </div>
+    <p class="hint">Add converts to audio and uploads it into Songs, where it plays in sync like any upload. Keep this page open until it finishes.</p>
+  </div>
+</div>
 <script src="/qrcode.js"></script>
 <script src="/longplay.js"></script>
 <script src="/app.js"></script>

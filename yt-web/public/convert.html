@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101114">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>YT Grab — Convert</title>
+<style>
+  :root { color-scheme: dark; --bg:#101114; --card:#1a1c21; --line:#2a2e37; --text:#e8eaf0; --muted:#9aa1ad; --accent:#4f8cff; --ok:#43c47a; --err:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); display:flex; justify-content:center; padding: 24px 16px calc(24px + env(safe-area-inset-bottom)); }
+  main { width: 100%; max-width: 560px; }
+  h1 { font-size: 24px; margin: 8px 0 4px; }
+  .muted { color: var(--muted); }
+  .card { margin-top: 16px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+  .title { font-weight: 600; overflow-wrap: anywhere; }
+  .bar { height: 10px; border-radius: 5px; background: #24272e; overflow: hidden; margin: 14px 0 10px; }
+  .bar > div { height: 100%; width: 0%; background: var(--accent); transition: width .2s; }
+  .status { min-height: 24px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+  a.btn, button { white-space: nowrap; padding: 13px 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); font-size: 15px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }
+  a.primary { flex: 1 1 100%; text-align: center; background: var(--accent); border-color: var(--accent); color: #fff; }
+  .hidden { display: none !important; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>YT Grab — Convert</h1>
+  <p class="muted">Converting in your browser. Keep this tab open until it finishes.</p>
+  <div class="card">
+    <div id="title" class="title"></div>
+    <div class="bar"><div id="fill"></div></div>
+    <div id="status" class="status">Starting…</div>
+    <div class="row">
+      <a id="save" class="btn primary hidden" download>Save file</a>
+      <button id="cancel" type="button">Cancel</button>
+    </div>
+  </div>
+  <p class="hint">When conversion finishes, tap <b>Save</b> to store the file in Files → Downloads. You can close this tab once the download starts.</p>
+</main>
+<script src="/assets/convert.js"></script>
+<script>
+(function () {
+  var $ = function (s) { return document.querySelector(s); };
+  var q = new URLSearchParams(location.search);
+  var u = q.get("u") || "";
+  var fmt = (q.get("fmt") || "").toLowerCase();
+  var name = q.get("name") || "";
+  var statusEl = $("#status"), fill = $("#fill"), save = $("#save"), cancel = $("#cancel");
+  var cleanup = null, running = true;
+
+  function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = "status" + (cls ? " " + cls : ""); }
+  function setProgress(p, text, cls) {
+    fill.style.width = Math.max(0, Math.min(100, Math.round(p * 100))) + "%";
+    if (text) setStatus(text, cls);
+  }
+  function mb(n) { return (n / 1048576).toFixed(1) + " MB"; }
+  var labels = { mp4: "MP4", m4a: "M4A", mp3: "MP3" };
+  var label = labels[fmt] || fmt.toUpperCase();
+
+  if (!window.YTConvert) {
+    running = false;
+    setStatus("The converter failed to load.", "err");
+    cancel.textContent = "Close";
+  } else if (!/^\/api\/file\/\d+/.test(u) || !labels[fmt]) {
+    running = false;
+    setStatus("This conversion link is invalid.", "err");
+    cancel.textContent = "Close";
+  } else {
+    if (!name) name = "converted." + fmt;
+    $("#title").textContent = name + " (" + label + ")";
+    document.title = "Convert to " + label + " — YT Grab";
+    var started = Date.now(), lastPaint = 0;
+    setProgress(0, "Converting to " + label + "…");
+    window.YTConvert.run({
+      url: location.origin + u,
+      format: fmt,
+      filename: name,
+      onProgress: function (p, bytes) {
+        var now = Date.now();
+        if (now - lastPaint < 150 && p < 1) return;
+        lastPaint = now;
+        setProgress(p, "Converting to " + label + "… " + Math.round(p * 100) + "% · " + mb(bytes) + " · " + Math.round((now - started) / 1000) + "s", "");
+      },
+    }).then(function (res) {
+      running = false;
+      cleanup = res.cleanup || null;
+      setProgress(1, "Ready — " + mb(res.size) + ". Tap Save to download it to Files → Downloads.", "ok");
+      save.href = res.blobUrl;
+      save.setAttribute("download", res.filename || name);
+      save.textContent = "Save " + (res.filename || name) + " (" + mb(res.size) + ")";
+      save.classList.remove("hidden");
+      cancel.textContent = "Close";
+    }).catch(function (e) {
+      running = false;
+      var msg = (e && e.message) || "Conversion failed";
+      if (e && /cancel/i.test(e.name || "")) setProgress(0, "Conversion cancelled.", "err");
+      else setProgress(0, msg, "err");
+      cancel.textContent = "Close";
+    });
+  }
+
+  cancel.onclick = async function () {
+    if (running) {
+      cancel.textContent = "Cancelling…";
+      try { await window.YTConvert.cancel(); } catch (e) {}
+      setTimeout(function () { cancel.textContent = "Close"; }, 800);
+      return;
+    }
+    if (cleanup) { try { cleanup(); } catch (e) {} cleanup = null; }
+    $(".card").classList.add("hidden");
+    setStatus("");
+  };
+})();
+</script>
+</body>
+</html>

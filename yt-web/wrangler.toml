@@ -1,0 +1,31 @@
+name = "ytgrab"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Static client assets: /convert.html and /assets/convert.js (bundled converter).
+[assets]
+directory = "./public"
+
+# Secrets (set with `npx wrangler secret put ... -c yt-web/wrangler.toml`):
+#   TORBOX_TOKEN  TorBox API key (fetches YouTube and serves the file from its CDN)
+#   PIN           the PIN that unlocks the page (checked server-side)
+
+# GUARD counts wrong PIN attempts so the PIN can't be brute-forced.
+# VAULT remembers the last few finished downloads (across page reloads) and
+# caches video metadata.
+[[durable_objects.bindings]]
+name = "GUARD"
+class_name = "Guard"
+
+[[durable_objects.bindings]]
+name = "VAULT"
+class_name = "Vault"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Guard"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Vault"]

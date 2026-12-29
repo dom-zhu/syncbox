@@ -469,7 +469,14 @@
   function reconcile() {
     if (!ctx || !state) return;
     ytTick();
-    if (isYT(curTrack())) { stopPlayer(); cancelPreNext(); return; }
+    if (isYT(curTrack())) { stopPlayer(); cancelPreNext(); stopStream(); return; }
+    if (streamCurrent()) {
+      stopPlayer();
+      cancelPreNext();
+      streamTick();
+      return;
+    }
+    if (streamPlayer && streamPlayer.id !== state.current) stopStream();
     const want = state.playing && state.current && buffers.has(state.current) &&
       ctx.state === "running" && clock.ready;
     if (!want) { stopPlayer(); cancelPreNext(); return; }
@@ -525,6 +532,16 @@
   let loadingCurrentId = null; // foreground download/decode in progress
   let loadingNextId = null;    // next-song prefetch/decode in progress
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Streaming playback: start as soon as a couple of seconds are buffered, then
+  // keep downloading the rest in the background and stay locked to the room
+  // timeline. This avoids waiting for the whole file first on slow connections;
+  // songs that are already decoded still use the sample-accurate AudioBuffer path.
+  const localStreamUrls = new Map(); // id -> blob: URL for songs uploaded by this phone
+  const streamFailed = new Set();    // ids that failed streaming; fall back to full download
+  let streamPlayer = null;
+  let lastStreamErr = null;
+  const STREAM_BUFFER_LEAD = 2.0;    // seconds of audio to have ready before starting
 
   function fetchRaw(id) {
     if (!raw.has(id)) {
@@ -599,6 +616,184 @@
     return entry.p;
   }
 
+  function streamCurrent() {
+    return streamPlayer && state && streamPlayer.id === state.current ? streamPlayer : null;
+  }
+  function streamPlaying() {
+    const sp = streamCurrent();
+    return !!(sp && !sp.audio.paused && !sp.audio.ended);
+  }
+  function streamOutLat() {
+    return (ctx ? (ctx.outputLatency || ctx.baseLatency || 0) : 0) + latencyMs / 1000;
+  }
+  function streamUrlFor(t) {
+    if (localStreamUrls.has(t.id)) return localStreamUrls.get(t.id);
+    const qs = new URLSearchParams();
+    if (t.size) qs.set("size", String(t.size));
+    if (t.chunks) qs.set("n", String(t.chunks));
+    else if (t.size) qs.set("n", String(Math.ceil(t.size / CHUNK)));
+    if (t.type) qs.set("type", t.type);
+    const q = qs.toString();
+    return "/api/song/" + t.id + (q ? "?" + q : "");
+  }
+  function streamCanUse(t) {
+    return !!(t && !isYT(t) && !streamFailed.has(t.id) && ctx);
+  }
+  function streamBufferedEnd(a, pos) {
+    const b = a.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (b.start(i) <= pos + 0.3 && b.end(i) >= pos) return b.end(i);
+    }
+    return -1;
+  }
+  function streamHasBuffer(a, pos) {
+    if (a.readyState >= 4) return true;
+    const end = streamBufferedEnd(a, pos);
+    if (end < 0) return false;
+    const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : 0;
+    const remain = dur ? Math.max(0, dur - pos) : STREAM_BUFFER_LEAD;
+    const want = Math.min(STREAM_BUFFER_LEAD, Math.max(0.5, remain));
+    return end >= pos + want - 0.05;
+  }
+  function stopStream() {
+    const sp = streamPlayer;
+    if (!sp) return;
+    streamPlayer = null;
+    sp.stopped = true;
+    try { sp.audio.pause(); } catch {}
+    try { sp.audio.removeAttribute("src"); sp.audio.load(); } catch {}
+    try { sp.source.disconnect(); } catch {}
+    try { sp.audio.remove(); } catch {}
+  }
+  function streamFallback(sp, why) {
+    if (streamPlayer !== sp) return;
+    if (sp.id) streamFailed.add(sp.id);
+    console.warn("streaming failed, falling back to full download:", why);
+    lastStreamErr = null;
+    stopStream();
+    loadError = false;
+    loadErrorWhy = "";
+    streamTick(); // no-op, clears state
+    if (state && state.current === sp.id) loadCurrent();
+    updateStatus();
+  }
+  function ensureStream(t) {
+    if (streamPlayer && streamPlayer.id === t.id && streamPlayer.gen === engineGen) return streamPlayer;
+    stopStream();
+    if (!ctx || !router) return null;
+    const audio = document.createElement("audio");
+    audio.preload = "auto";
+    audio.playsInline = true;
+    audio.setAttribute("playsinline", "");
+    audio.setAttribute("webkit-playsinline", "");
+    audio.style.display = "none";
+    audio.dataset.song = t.id;
+    audio.className = "stream-audio";
+    audio.src = streamUrlFor(t);
+    document.body.appendChild(audio);
+    let source;
+    try {
+      source = ctx.createMediaElementSource(audio);
+      source.connect(router.bus);
+    } catch (e) {
+      try { audio.remove(); } catch {}
+      streamFailed.add(t.id);
+      console.warn("streaming unavailable:", e && e.message ? e.message : e);
+      return null;
+    }
+    const sp = { id: t.id, audio, source, gen: engineGen, stopped: false, lastErr: null, error: null };
+    streamPlayer = sp;
+    lastStreamErr = null;
+    const alive = () => streamPlayer === sp && !sp.stopped;
+    audio.addEventListener("loadedmetadata", () => {
+      if (!alive()) return;
+      const d = audio.duration;
+      const track = trackById(t.id);
+      if (d > 0 && isFinite(d) && track && !track.duration) send({ type: "duration", id: t.id, duration: d });
+      streamTick();
+      updateStatus();
+    });
+    for (const ev of ["canplay", "progress", "seeked", "playing", "pause", "waiting"]) {
+      audio.addEventListener(ev, () => {
+        if (!alive()) return;
+        streamTick();
+        updateStatus();
+      });
+    }
+    audio.addEventListener("error", () => {
+      if (!alive()) return;
+      const err = audio.error;
+      streamFallback(sp, err ? `media error ${err.code || ""} ${err.message || ""}`.trim() : "media error");
+    });
+    return sp;
+  }
+  function streamTick() {
+    const sp = streamPlayer;
+    if (!sp || !state || !ctx || ctx.state !== "running" || sp.stopped) return;
+    const t = curTrack();
+    if (!t || sp.id !== t.id || isYT(t)) return;
+    const a = sp.audio;
+    if (!state.playing) {
+      if (!a.paused) { try { a.pause(); } catch {} }
+      const target = Math.max(0, state.pausePos || 0);
+      if (a.readyState >= 1 && !a.seeking && Math.abs(a.currentTime - target) > 0.35) {
+        try { a.currentTime = target; } catch {}
+      }
+      return;
+    }
+    if (!clock.ready) {
+      if (!a.paused) { try { a.pause(); } catch {} }
+      return;
+    }
+    const now = serverNow();
+    const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : (t.duration || 0);
+    // Fresh play/seek has a short server-side lead: prepare at zero and wait for it.
+    if (state.startAt > now + 120) {
+      if (!a.paused) { try { a.pause(); } catch {} }
+      if (a.readyState >= 1 && !a.seeking && Math.abs(a.currentTime) > 0.25) {
+        try { a.currentTime = 0; } catch {}
+      }
+      return;
+    }
+    const expected = Math.max(0, (now - state.startAt) / 1000 + streamOutLat());
+    if (dur && expected >= dur - 0.05) return;
+    if (a.paused) {
+      if (a.readyState < 2) return;
+      const want = Math.min(expected, dur ? Math.max(0, dur - 0.05) : expected);
+      if (Math.abs(a.currentTime - want) > 0.25 && !a.seeking) {
+        try { a.currentTime = want; } catch {}
+        return;
+      }
+      if (a.seeking || !streamHasBuffer(a, a.currentTime)) return;
+      // Aim slightly ahead: play() takes a moment to start.
+      if (Math.abs(a.currentTime - want) < 0.2) {
+        try { a.currentTime = Math.max(0, want + 0.06); } catch {}
+      }
+      a.playbackRate = 1;
+      const p = a.play();
+      if (p && p.catch) p.catch((e) => {
+        if (e && e.name === "AbortError") return;
+        streamFallback(sp, e && e.name ? e.name : "play failed");
+      });
+      return;
+    }
+    const err = a.currentTime - expected;
+    sp.lastErr = err;
+    lastStreamErr = err;
+    if (Math.abs(err) > 0.3) {
+      try { a.currentTime = expected; } catch {}
+      if (a.playbackRate !== 1) a.playbackRate = 1;
+    } else if (Math.abs(err) > 0.03) {
+      const rate = Math.max(0.97, Math.min(1.03, 1 - err * 0.4));
+      if (Math.abs((a.playbackRate || 1) - rate) > 0.002) a.playbackRate = rate;
+    } else if (a.playbackRate !== 1) {
+      a.playbackRate = 1;
+    }
+  }
+  setInterval(() => {
+    if (streamPlayer) { streamTick(); updateStatus(); }
+  }, 250);
+
   function prefetchNext(id) {
     if (!id || loadingNextId === id) return;
     if (buffers.has(id)) { schedulePreNext(); return; }
@@ -625,9 +820,11 @@
     }
     if (preNext && !keep.has(preNext.id)) cancelPreNext();
     lastLoadTry = performance.now();
-    if (!id) { updateStatus(); return; }
+    if (!id) { stopStream(); updateStatus(); return; }
+    const curT = trackById(id);
     const nextIsAudio = next && !isYT(trackById(next));
-    if (isYT(trackById(id))) {
+    if (isYT(curT)) {
+      stopStream();
       loadingCurrentId = null;
       ensureYT();
       ytTick();
@@ -635,6 +832,22 @@
       if (nextIsAudio) prefetchNext(next);
       return;
     }
+    // Not decoded yet? Stream it now (buffered a couple of seconds) instead of
+    // waiting for the whole file. Decoded buffers still use the exact path.
+    if (!buffers.has(id) && streamCanUse(curT)) {
+      stopPlayer();
+      cancelPreNext();
+      loadingCurrentId = null;
+      loadError = false;
+      loadErrorWhy = "";
+      if (ensureStream(curT)) {
+        streamTick();
+        updateStatus();
+        return;
+      }
+    }
+    // Exact-buffer path (already decoded, or streaming unavailable/failed).
+    stopStream();
     loadError = false;
     updateStatus();
     const gen = engineGen;
@@ -664,11 +877,11 @@
 
   let prefetching = false;
   async function prefetchAll() {
-    if (prefetching || loadingCurrentId || loadingNextId) return;
+    if (prefetching || loadingCurrentId || loadingNextId || streamCurrent()) return;
     prefetching = true;
     try {
       for (;;) {
-        if (loadingCurrentId || loadingNextId) break; // current/next get the bandwidth first
+        if (loadingCurrentId || loadingNextId || streamCurrent()) break; // current/next get the bandwidth first
         let cached = 0;
         for (const k of raw.keys()) cached += (trackById(k) || {}).size || 0;
         if (cached > PREFETCH_TOTAL) break;
@@ -801,7 +1014,25 @@
   function computeStatus() {
     if (!ctx || ctx.state !== "running" || stalled) return "muted";
     if (!state || !state.current) return "idle";
-    if (isYT(curTrack())) return ytStatus();
+    const t = curTrack();
+    if (isYT(t)) return ytStatus();
+    const sp = streamCurrent();
+    if (sp) {
+      if (sp.error) return "error";
+      const a = sp.audio;
+      if (a.readyState < 1) return "loading";
+      const streamDur = isFinite(a.duration) && a.duration > 0 ? a.duration : (t.duration || 0);
+      if (state.playing && clock.ready) {
+        const now = serverNow();
+        if (state.startAt > now + 120) return streamHasBuffer(a, 0) ? "ready" : "loading";
+        if (streamDur && now >= state.startAt + streamDur * 1000) return "ready";
+        if (!a.paused) return "playing";
+        const pos = Math.max(0, Math.min(streamDur || Infinity, (now - state.startAt) / 1000 + streamOutLat()));
+        return streamHasBuffer(a, pos) ? "ready" : "loading";
+      }
+      const pos = Math.max(0, state.pausePos || 0);
+      return a.readyState >= 2 || streamHasBuffer(a, pos) ? "ready" : "loading";
+    }
     if (loadError) return "error";
     if (!buffers.has(state.current)) return "loading";
     if (state.playing && clock.ready && serverNow() > state.startAt + 500) {
@@ -832,7 +1063,9 @@
   const curTrack = () => state && state.tracks.find((t) => t.id === state.current);
   const curDuration = () => {
     const t = curTrack();
-    return (t && t.duration) || (buffers.get(state && state.current) || {}).duration ||
+    const sp = streamCurrent();
+    const streamDur = sp && sp.audio && isFinite(sp.audio.duration) && sp.audio.duration > 0 ? sp.audio.duration : 0;
+    return (t && t.duration) || streamDur || (buffers.get(state && state.current) || {}).duration ||
       (isYT(t) && ytReady && ytLoadedId === t.videoId ? yt.getDuration() || 0 : 0);
   };
   const curPos = () => {
@@ -1153,20 +1386,22 @@
     else if (myStatus === "lining") { txt = "Lining up the video…"; cls += " warn"; }
     else if (myStatus === "needtap") { txt = "Tap the video once to start it on this phone"; cls += " warn"; }
     else if (myStatus === "ad") { txt = "Way out of time (YouTube may be showing an ad) — will rejoin after"; cls += " warn"; }
-    else if (state.playing && roomVolume() < 0.15 && (player || isYT(t))) { txt = `Master volume is very low (${Math.round(roomVolume() * 100)}%) — slide it up`; cls += " warn"; }
+    else if (state.playing && roomVolume() < 0.15 && (player || streamPlaying() || isYT(t))) { txt = `Master volume is very low (${Math.round(roomVolume() * 100)}%) — slide it up`; cls += " warn"; }
     else if (isYT(t) && myStatus === "playing") { txt = "● Playing in sync (YouTube)"; cls += " ok"; }
-    else if (state.playing && player) {
+    else if (state.playing && (player || streamPlaying())) {
       const es = effectiveSide();
-      txt = "● Playing in sync" + (es === "L" ? " · LEFT side" : es === "R" ? " · RIGHT side" : "");
+      txt = "● Playing in sync" + (streamPlaying() ? " (streaming)" : "") + (es === "L" ? " · LEFT side" : es === "R" ? " · RIGHT side" : "");
       cls += " ok";
     }
+    else if (state.playing && streamCurrent()) { txt = "Starting…"; cls += " warn"; }
     else if (state.playing && serverNow() < state.startAt) { txt = "Starting…"; }
     ls.textContent = txt;
     ls.className = cls;
 
     $("#syncInfo").textContent = clock.rtt == null ? "" :
       `clock ±${Math.max(1, Math.round(clock.rtt / 2))}ms · drift ${lastErr == null ? "–" : (lastErr * 1000).toFixed(1) + "ms"} · relocks ${resyncs} · auto-fixes ${autoFixes}` +
-      (isYT(t) && ytLastErr != null ? `${ytLocked ? " · 🔒 locked" : " · syncing"} · video off by ${(ytLastErr * 1000).toFixed(0)}ms (start delay ${Math.round(ytSeekLead * 1000)}ms, load time ${ytPrime.toFixed(1)}s) · video relocks ${ytRelocks}` : "");
+      (isYT(t) && ytLastErr != null ? `${ytLocked ? " · 🔒 locked" : " · syncing"} · video off by ${(ytLastErr * 1000).toFixed(0)}ms (start delay ${Math.round(ytSeekLead * 1000)}ms, load time ${ytPrime.toFixed(1)}s) · video relocks ${ytRelocks}` : "") +
+      (streamCurrent() ? ` · stream ${streamCurrent().audio.paused ? "buffering" : "locked"} · off ${lastStreamErr == null ? "–" : (lastStreamErr * 1000).toFixed(0) + "ms"}` : "");
     $("#stereoYTNote").classList.toggle("hidden", !(state.stereo && isYT(t)));
 
     // first phone to see the song end asks for the next one (server ignores duplicates)
@@ -1215,6 +1450,7 @@
     latencyMs = Math.max(-500, Math.min(1000, latencyMs + d));
     renderLatency();
     if (player) { startPlayer(); schedulePreNext(); }
+    if (streamCurrent()) streamTick();
   };
   $("#latUp").onclick = () => nudge(10);
   $("#latDown").onclick = () => nudge(-10);
@@ -1302,6 +1538,11 @@
     const localBuf = f.arrayBuffer();
     localBuf.catch(() => {});
     if (!raw.has(id)) raw.set(id, localBuf);
+    let localUrl = null;
+    try {
+      localUrl = URL.createObjectURL(f);
+      localStreamUrls.set(id, localUrl);
+    } catch {}
     let r, j;
     try {
       for (let attempt = 1; ; attempt++) {
@@ -1320,6 +1561,10 @@
       if (!r.ok) throw new Error(j.error || "upload didn't finish");
     } catch (e) {
       if (raw.get(id) === localBuf) raw.delete(id);
+      if (localUrl && localStreamUrls.get(id) === localUrl) {
+        localStreamUrls.delete(id);
+        URL.revokeObjectURL(localUrl);
+      }
       throw e;
     }
     if (!raw.has(id)) raw.set(id, localBuf);
@@ -1903,10 +2148,10 @@
     $("#unlock").classList.toggle("hidden", ctx.state === "running" && !stalled);
 
     // 3) song failed or got stuck loading -> try again
-    if (state && state.current && !isYT(curTrack()) && !buffers.has(state.current) && now - lastLoadTry > 5000) loadCurrent();
+    if (state && state.current && !isYT(curTrack()) && !streamCurrent() && !buffers.has(state.current) && now - lastLoadTry > 5000) loadCurrent();
 
     // 4) should be playing but isn't -> start it
-    if (state && state.playing && !player) reconcile();
+    if (state && state.playing && !player && !streamCurrent()) reconcile();
 
     updateStatus();
   }, 1000);
@@ -1915,6 +2160,7 @@
   // Build a fresh audio engine. Must run inside a tap. Never waits on resume():
   // on iPhones that promise can hang, which used to leave the phone silent.
   function newAudioEngine() {
+    stopStream();
     const old = ctx;
     if (old) {
       old.onstatechange = null;
@@ -1938,6 +2184,7 @@
     resetYT();
     stopPlayer();
     cancelPreNext();
+    stopStream();
     newAudioEngine();
     chime();
     // decode songs again inside the new engine (downloads are kept, so this is quick)

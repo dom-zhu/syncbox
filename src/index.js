@@ -589,6 +589,55 @@ async function stored(env, key) {
   const o = await env.FILES.get(key);
   if (o) return { body: o.body, type: o.httpMetadata?.contentType, full: o.size === CHUNK, size: o.size, etag: o.httpEtag };
 }
+
+// Size, piece count and content type of a stored song. Client hints (size/n/type)
+// avoid extra R2 head calls for streaming <audio> requests; if they're missing
+// we probe the bucket.
+async function songLayout(env, id, url) {
+  const qSize = Number(url.searchParams.get("size"));
+  const qChunks = Number(url.searchParams.get("n"));
+  const qType = String(url.searchParams.get("type") || "").slice(0, 100);
+  if (qSize > 0 && qSize <= MAX_FILE && Number.isInteger(qChunks) && qChunks === Math.ceil(qSize / CHUNK)) {
+    return { size: qSize, chunks: qChunks, type: qType || "audio/mpeg" };
+  }
+  let h = await env.FILES.head(`${id}:0`);
+  if (h) {
+    const type = h.httpMetadata?.contentType || qType || "audio/mpeg";
+    if (h.size < CHUNK) return { size: h.size, chunks: 1, type };
+    let total = h.size, chunks = 1, last = h;
+    while (last.size === CHUNK && chunks < 20) {
+      const next = await env.FILES.head(`${id}:${chunks}`);
+      if (!next) break;
+      total += next.size;
+      chunks++;
+      last = next;
+      if (next.size < CHUNK) break;
+    }
+    return { size: total, chunks, type };
+  }
+  h = await env.FILES.head(id);
+  if (h) return { size: h.size, chunks: 0, type: h.httpMetadata?.contentType || qType || "audio/mpeg" };
+  return null;
+}
+
+function parseByteRange(header, total) {
+  if (!header || !(total > 0)) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(header).trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null;
+  let start, end;
+  if (m[1] === "") {
+    const n = Number(m[2]);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    start = Math.max(0, total - n);
+    end = total - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === "" ? total - 1 : Number(m[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) return null;
+    end = Math.min(end, total - 1);
+  }
+  return { start, end, length: end - start + 1 };
+}
 const noRoom = () => json({ error: "There's no room with that code" }, 404);
 
 export default {
@@ -807,20 +856,83 @@ export default {
     const song = url.pathname.match(/^\/api\/song\/([0-9a-f-]{36})$/);
     if (song) {
       const id = song[1];
-      const type = (f) => ({ "content-type": f.type || "audio/mpeg", "cache-control": "public, max-age=31536000, immutable" });
+      const method = request.method;
+      if (method !== "GET" && method !== "HEAD") return new Response("Method not allowed", { status: 405 });
+      const cacheHeaders = { "cache-control": "public, max-age=31536000, immutable", "accept-ranges": "bytes" };
+      const type = (f) => ({ ...cacheHeaders, "content-type": f.type || "audio/mpeg" });
       const headersFor = (f) => {
         const h = type(f);
         if (f.size) h["content-length"] = String(f.size);
         if (f.etag) h.etag = f.etag;
         return h;
       };
-      // stored in pieces? stream them back-to-back as one file; every piece but the last is full
+
+      // Streaming audio uses Range requests. Serve ranges straight from R2.
+      const rangeHeader = request.headers.get("range");
+      const layout = rangeHeader || url.searchParams.has("size") ? await songLayout(env, id, url) : null;
+      if (rangeHeader) {
+        if (!layout) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+        const r = parseByteRange(rangeHeader, layout.size);
+        if (!r) {
+          return new Response(null, {
+            status: 416,
+            headers: { ...cacheHeaders, "content-type": layout.type || "audio/mpeg", "content-range": `bytes */${layout.size}` },
+          });
+        }
+        const headers = {
+          ...cacheHeaders,
+          "content-type": layout.type || "audio/mpeg",
+          "content-range": `bytes ${r.start}-${r.end}/${layout.size}`,
+          "content-length": String(r.length),
+        };
+        if (layout.chunks <= 1) {
+          const key = layout.chunks === 0 ? id : `${id}:0`;
+          const sliceOpts = { range: { offset: r.start, length: r.length } };
+          let obj = await env.FILES.get(key, sliceOpts);
+          if (!obj && layout.chunks === 1) obj = await env.FILES.get(id, sliceOpts); // legacy whole-file song
+          if (!obj) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+          if (obj.httpMetadata?.contentType) headers["content-type"] = obj.httpMetadata.contentType;
+          if (obj.httpEtag) headers.etag = obj.httpEtag;
+          return new Response(method === "HEAD" ? null : obj.body, { status: 206, headers });
+        }
+        const startChunk = Math.floor(r.start / CHUNK);
+        const endChunk = Math.floor(r.end / CHUNK);
+        if (startChunk === endChunk) {
+          const chunkStart = startChunk * CHUNK;
+          const obj = await env.FILES.get(`${id}:${startChunk}`, {
+            range: { offset: r.start - chunkStart, length: r.length },
+          });
+          if (!obj) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
+          return new Response(method === "HEAD" ? null : obj.body, { status: 206, headers });
+        }
+        if (method === "HEAD") return new Response(null, { status: 206, headers });
+        const { readable, writable } = new TransformStream();
+        ctx.waitUntil((async () => {
+          try {
+            for (let i = startChunk; i <= endChunk; i++) {
+              const chunkStart = i * CHUNK;
+              const from = Math.max(r.start, chunkStart) - chunkStart;
+              const to = Math.min(r.end + 1, chunkStart + CHUNK);
+              const obj = await env.FILES.get(`${id}:${i}`, { range: { offset: from, length: to - Math.max(r.start, chunkStart) } });
+              if (!obj) throw new Error("missing song piece");
+              await obj.body.pipeTo(writable, { preventClose: true });
+            }
+            await writable.close();
+          } catch (e) {
+            await writable.abort(e).catch(() => {});
+          }
+        })());
+        return new Response(readable, { status: 206, headers });
+      }
+
+      // Full response. Most songs are one piece (< 20 MB): hand R2's body straight
+      // to the client with a Content-Length.
       const first = await stored(env, `${id}:0`);
       if (first) {
-        // Most songs are one piece (< 20 MB): hand R2's body straight to the client
-        // with a Content-Length, so the browser doesn't have to wait on a chunked
-        // TransformStream just to learn how big the file is.
-        if (!first.full) return new Response(first.body, { headers: headersFor(first) });
+        if (!first.full) return new Response(method === "HEAD" ? null : first.body, { headers: headersFor(first) });
+        const headers = type(first);
+        if (layout && layout.size) headers["content-length"] = String(layout.size);
+        if (method === "HEAD") return new Response(null, { headers });
         const { readable, writable } = new TransformStream();
         ctx.waitUntil((async () => {
           try {
@@ -830,11 +942,11 @@ export default {
             await writable.abort(e).catch(() => {});
           }
         })());
-        return new Response(readable, { headers: type(first) });
+        return new Response(readable, { headers });
       }
       const whole = await stored(env, id); // the first songs were stored whole
       if (!whole) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
-      return new Response(whole.body, { headers: headersFor(whole) });
+      return new Response(method === "HEAD" ? null : whole.body, { headers: headersFor(whole) });
     }
 
     const a = ASSETS[url.pathname] || (/^\/(index\.html|\d{4})$/.test(url.pathname) ? ASSETS["/"] : null);

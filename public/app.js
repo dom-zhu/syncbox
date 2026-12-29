@@ -522,6 +522,8 @@
   const raw = new Map();      // id -> Promise<ArrayBuffer>
   const buffers = new Map();  // id -> AudioBuffer
   const decoding = new Map(); // id -> Promise<AudioBuffer>
+  let loadingCurrentId = null; // foreground download/decode in progress
+  let loadingNextId = null;    // next-song prefetch/decode in progress
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function fetchRaw(id) {
@@ -597,6 +599,19 @@
     return entry.p;
   }
 
+  function prefetchNext(id) {
+    if (!id || loadingNextId === id) return;
+    if (buffers.has(id)) { schedulePreNext(); return; }
+    loadingNextId = id;
+    ensureDecoded(id)
+      .then(() => schedulePreNext())
+      .catch(() => {})
+      .finally(() => {
+        if (loadingNextId === id) loadingNextId = null;
+        prefetchAll();
+      });
+  }
+
   async function loadCurrent() {
     if (!ctx || !state) return;
     const ids = state.tracks.map((t) => t.id);
@@ -613,15 +628,17 @@
     if (!id) { updateStatus(); return; }
     const nextIsAudio = next && !isYT(trackById(next));
     if (isYT(trackById(id))) {
+      loadingCurrentId = null;
       ensureYT();
       ytTick();
       updateStatus();
-      if (nextIsAudio) ensureDecoded(next).catch(() => {});
+      if (nextIsAudio) prefetchNext(next);
       return;
     }
     loadError = false;
     updateStatus();
     const gen = engineGen;
+    loadingCurrentId = id;
     try {
       const b = await ensureDecoded(id);
       if (gen !== engineGen || !state || state.current !== id) return;
@@ -631,7 +648,7 @@
       if (t && !t.duration) send({ type: "duration", id, duration: b.duration });
       reconcile();
       updateStatus();
-      if (nextIsAudio) ensureDecoded(next).then(() => schedulePreNext()).catch(() => {});
+      if (nextIsAudio) prefetchNext(next);
     } catch (e) {
       console.error(e);
       if (gen === engineGen && state && state.current === id && !buffers.has(id)) {
@@ -639,19 +656,30 @@
         loadErrorWhy = (e && e.message) || "unknown error";
         updateStatus();
       }
+    } finally {
+      if (loadingCurrentId === id) loadingCurrentId = null;
+      prefetchAll();
     }
   }
 
   let prefetching = false;
   async function prefetchAll() {
-    if (prefetching) return;
+    if (prefetching || loadingCurrentId || loadingNextId) return;
     prefetching = true;
     try {
       for (;;) {
+        if (loadingCurrentId || loadingNextId) break; // current/next get the bandwidth first
         let cached = 0;
         for (const k of raw.keys()) cached += (trackById(k) || {}).size || 0;
         if (cached > PREFETCH_TOTAL) break;
-        const t = state && state.tracks.find((t) => !isYT(t) && !raw.has(t.id) && (t.size || 0) <= PREFETCH_MAX);
+        if (!state) break;
+        // Prefetch in play order starting after the current song, so the next few
+        // songs are ready before far-away ones.
+        const curIdx = state.tracks.findIndex((t) => t.id === state.current);
+        const ordered = curIdx >= 0
+          ? [...state.tracks.slice(curIdx + 1), ...state.tracks.slice(0, curIdx)]
+          : state.tracks;
+        const t = ordered.find((t) => !isYT(t) && !raw.has(t.id) && (t.size || 0) <= PREFETCH_MAX);
         if (!t) break;
         await fetchRaw(t.id).catch(() => {});
         if (!raw.has(t.id)) break; // failed; try again on next update
@@ -1269,22 +1297,32 @@
         catch (err) { if (err.fatal || attempt >= 3) throw err; await sleep(1500 * attempt); }
       }
     }
+    // Keep the file we just uploaded in memory before the room announces it, so
+    // this phone doesn't re-download it if it becomes the current song.
+    const localBuf = f.arrayBuffer();
+    localBuf.catch(() => {});
+    if (!raw.has(id)) raw.set(id, localBuf);
     let r, j;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        r = await fetch("/api/upload/done", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
-        });
-        j = await r.json().catch(() => ({}));
-        if (r.ok || (r.status < 500 && r.status !== 429) || attempt >= 3) break;
-      } catch (e) {
-        if (attempt >= 3) throw e;
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          r = await fetch("/api/upload/done", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ room, id, n, size: f.size, name, by: myName, about: await length }),
+          });
+          j = await r.json().catch(() => ({}));
+          if (r.ok || (r.status < 500 && r.status !== 429) || attempt >= 3) break;
+        } catch (e) {
+          if (attempt >= 3) throw e;
+        }
+        await sleep(1500 * attempt);
       }
-      await sleep(1500 * attempt);
+      if (!r.ok) throw new Error(j.error || "upload didn't finish");
+    } catch (e) {
+      if (raw.get(id) === localBuf) raw.delete(id);
+      throw e;
     }
-    if (!r.ok) throw new Error(j.error || "upload didn't finish");
-    if (!raw.has(id)) raw.set(id, f.arrayBuffer()); // no need to download what we just sent
+    if (!raw.has(id)) raw.set(id, localBuf);
     return { id, name, size: f.size, type };
   }
   $("#file").onchange = async (e) => {

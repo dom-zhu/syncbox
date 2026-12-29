@@ -587,7 +587,7 @@ async function sendSongs(env, from, to, ids) {
 // a stored file or piece, or null
 async function stored(env, key) {
   const o = await env.FILES.get(key);
-  if (o) return { body: o.body, type: o.httpMetadata?.contentType, full: o.size === CHUNK };
+  if (o) return { body: o.body, type: o.httpMetadata?.contentType, full: o.size === CHUNK, size: o.size, etag: o.httpEtag };
 }
 const noRoom = () => json({ error: "There's no room with that code" }, 404);
 
@@ -808,9 +808,19 @@ export default {
     if (song) {
       const id = song[1];
       const type = (f) => ({ "content-type": f.type || "audio/mpeg", "cache-control": "public, max-age=31536000, immutable" });
+      const headersFor = (f) => {
+        const h = type(f);
+        if (f.size) h["content-length"] = String(f.size);
+        if (f.etag) h.etag = f.etag;
+        return h;
+      };
       // stored in pieces? stream them back-to-back as one file; every piece but the last is full
       const first = await stored(env, `${id}:0`);
       if (first) {
+        // Most songs are one piece (< 20 MB): hand R2's body straight to the client
+        // with a Content-Length, so the browser doesn't have to wait on a chunked
+        // TransformStream just to learn how big the file is.
+        if (!first.full) return new Response(first.body, { headers: headersFor(first) });
         const { readable, writable } = new TransformStream();
         ctx.waitUntil((async () => {
           try {
@@ -824,7 +834,7 @@ export default {
       }
       const whole = await stored(env, id); // the first songs were stored whole
       if (!whole) return new Response("Not found", { status: 404, headers: { "cache-control": "no-store" } });
-      return new Response(whole.body, { headers: type(whole) });
+      return new Response(whole.body, { headers: headersFor(whole) });
     }
 
     const a = ASSETS[url.pathname] || (/^\/(index\.html|\d{4})$/.test(url.pathname) ? ASSETS["/"] : null);

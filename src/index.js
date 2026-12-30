@@ -217,6 +217,8 @@ const emptyRoom = () => ({ tracks: [], current: null, playing: false, startAt: 0
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    // sleeping phones send this once a minute; it's answered without waking the room, so it costs no running time
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("zzz", "zzz"));
     ctx.blockConcurrencyWhile(async () => {
       this.s = (await ctx.storage.get("state")) || emptyRoom();
       if (!["off", "all", "one"].includes(this.s.repeat)) this.s.repeat = "off";

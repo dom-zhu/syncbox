@@ -55,11 +55,21 @@
     }
   }
 
+  // Sleeping when nobody is using the room (see goToSleep)
+  const NAP_PING_MS = 60000, NAP_PING = "zzz", NAP_TEXT = "Asleep to save battery. Tap to wake up.";
+  let napAfter = 10 * 60000;
+  let asleep = false, usedAt = Date.now(), wokeAt = 0;
+
+  // repeating checks, all of which stop while this phone is asleep
+  const checks = [];
+  function every(ms, fn) { checks.push({ ms, fn, timer: setInterval(fn, ms) }); }
+
   let pingTimer = null;
   function startPinging() {
     clearTimeout(pingTimer);
     let n = 0;
     const tick = () => {
+      if (asleep) { napPing(); return; }
       send({ type: "ping", t0: nowLocal() });
       n++;
       pingTimer = setTimeout(tick, n < 15 ? 100 : 2000);
@@ -306,7 +316,7 @@
     if (isYT(curTrack())) ensureYT();
   }
   // record each time the reported position changes
-  setInterval(() => {
+  every(20, () => {
     if (!ytReady || ytState !== 1) return;
     const v = yt.getCurrentTime();
     if (v !== ytLastV) {
@@ -314,7 +324,7 @@
       ytSamples.push({ v, t: performance.now() });
       if (ytSamples.length > 40) ytSamples.shift();
     }
-  }, 20);
+  });
   // the reports arrive late by varying amounts; the least-late ones are the truth
   function ytEstimate() {
     if (ytSamples.length < 3) return null;
@@ -464,7 +474,7 @@
       ytAlign(); // behind: line up again while paused
     }
   }
-  setInterval(() => { if (state) ytTick(); }, 250);
+  every(250, () => { if (state) ytTick(); });
 
   function reconcile() {
     if (!ctx || !state) return;
@@ -503,7 +513,7 @@
 
   // Keep checking: is what this speaker is playing right now where the shared
   // timeline says it should be? If not (clock drift, phone hiccup), re-lock.
-  setInterval(() => {
+  every(400, () => {
     if (!player || !state || !state.playing || !ctx || ctx.state !== "running") return;
     const t = outTS();
     if (t.c < player.startCtx + 0.3) return;
@@ -521,7 +531,7 @@
         schedulePreNext();
       }
     }
-  }, 400);
+  });
 
   // ---------------------------------------------------------------------------
   // Songs: download every song in the background; decode the current + next.
@@ -790,9 +800,9 @@
       a.playbackRate = 1;
     }
   }
-  setInterval(() => {
+  every(250, () => {
     if (streamPlayer) { streamTick(); updateStatus(); }
-  }, 250);
+  });
 
   function prefetchNext(id) {
     if (!id || loadingNextId === id) return;
@@ -907,10 +917,12 @@
   // ---------------------------------------------------------------------------
   function send(m) {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(m));
+    else if (Date.now() - wokeAt < 8000 && !["ping", "status", "hello"].includes(m.type)) held.push(m); // pressed while still waking up
   }
+  let held = [];
 
   let retry = 0;
-  let lastMsgAt = 0;
+  let lastMsgAt = 0, heardAt = 0; // heardAt is by the wall clock, which keeps counting while the phone is suspended
   let connectedAt = 0;
   let reconnectTimer = null;
   const CID = sessionStorage.getItem("cid") || Math.random().toString(36).slice(2, 10);
@@ -925,7 +937,7 @@
     ws.onopen = () => {
       opened = true;
       retry = 0;
-      $("#conn").textContent = "Connected";
+      $("#conn").textContent = asleep ? NAP_TEXT : "Connected";
       send({ type: "hello" });
       startPinging();
       sentStatus = null;
@@ -933,22 +945,23 @@
     };
     ws.onmessage = (ev) => {
       lastMsgAt = performance.now();
+      heardAt = Date.now();
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
       if (m.type === "pong") onPong(m);
-      else if (m.type === "welcome") { myId = m.you; members = m.members || []; rememberSide(); applyState(m.state); renderMembers(); applyRouting(); renderStereo(); }
+      else if (m.type === "welcome") { myId = m.you; members = m.members || []; rememberSide(); onState(m.state); renderMembers(); applyRouting(); renderStereo(); held.splice(0).forEach(send); }
       else if (m.type === "closed" || m.type === "kicked") sentAway(m.type);
-      else if (m.type === "state") applyState(m.state);
+      else if (m.type === "state") onState(m.state);
       else if (m.type === "members") { members = m.members || []; rememberSide(); renderMembers(); applyRouting(); renderStereo(); }
     };
     ws.onclose = (ev) => {
       if (ev.code === 4003 || ev.code === 4004) { sentAway(ev.code === 4004 ? "closed" : "kicked"); return; }
-      $("#conn").textContent = "Reconnecting…";
+      if (!asleep) $("#conn").textContent = "Reconnecting…";
       clearTimeout(pingTimer);
       // can't get in at all: was the room closed while this phone was away?
       if (!opened) fetch("/api/room?room=" + room).then((r) => { if (r.status === 404) sentAway("closed"); }).catch(() => {});
       clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connect, Math.min(4000, 300 * 2 ** retry++));
+      reconnectTimer = setTimeout(connect, asleep ? NAP_PING_MS : Math.min(4000, 300 * 2 ** retry++));
     };
   }
   // the room was closed, or this phone was removed from it: back to the start page, which says why
@@ -970,12 +983,12 @@
       try { ws.close(); } catch {}
     }
     clearTimeout(pingTimer);
-    $("#conn").textContent = "Reconnecting…";
+    if (!asleep) $("#conn").textContent = "Reconnecting…";
     connect();
   }
 
   function updateMediaSession() {
-    if (!("mediaSession" in navigator) || !state) return;
+    if (!("mediaSession" in navigator) || !state || asleep) return;
     const t = curTrack();
     try {
       navigator.mediaSession.metadata = new MediaMetadata({ title: t ? t.name : "SyncBox", artist: "SyncBox", album: t && t.by ? "added by " + t.by : "" });
@@ -983,7 +996,7 @@
     } catch {}
   }
   if ("mediaSession" in navigator) {
-    const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch {} };
+    const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, () => { wakeUp(); f(); }); } catch {} };
     h("play", () => send({ type: "play" }));
     h("pause", () => send({ type: "pause" }));
     h("nexttrack", () => send({ type: "next" }));
@@ -1012,6 +1025,7 @@
   let lastLoadTry = 0;
   let stalled = false;
   function computeStatus() {
+    if (asleep) return "asleep";
     if (!ctx || ctx.state !== "running" || stalled) return "muted";
     if (!state || !state.current) return "idle";
     const t = curTrack();
@@ -1304,7 +1318,7 @@
     btn.disabled = false;
   };
 
-  const statusText = { lining: "Lining up…", needtap: "Needs a tap on the video", ad: "Catching up (ad?)", playing: "Playing", stuck: "Not playing!", ready: "Ready", loading: "Loading song…", error: "Couldn't load this song", muted: "No sound — needs Fix sound", idle: "Waiting for a song", joining: "Joining…" };
+  const statusText = { lining: "Lining up…", needtap: "Needs a tap on the video", ad: "Catching up (ad?)", playing: "Playing", stuck: "Not playing!", ready: "Ready", loading: "Loading song…", error: "Couldn't load this song", muted: "No sound — needs Fix sound", idle: "Waiting for a song", joining: "Joining…", asleep: "Asleep" };
   function renderMembers() {
     const ul = $("#members");
     ul.innerHTML = "";
@@ -1357,6 +1371,7 @@
 
   let dragging = false;
   function frame() {
+    if (asleep) return;
     requestAnimationFrame(frame);
     if (!state) return;
     const t = curTrack();
@@ -1512,7 +1527,12 @@
       a.src = url;
     });
   }
-  async function uploadSong(f, opts = {}) {
+  let uploads = 0;
+  async function uploadSong(f, opts) {
+    uploads++;
+    try { return await uploadSongNow(f, opts); } finally { uploads--; }
+  }
+  async function uploadSongNow(f, opts = {}) {
     const bad = (m) => { const e = new Error(m); e.preflight = true; return e; };
     if (f.size > MAX_BYTES) throw bad(`That file is ${mb(f.size)}. Songs can be up to 100 MB — try an MP3 or M4A version.`);
     await refreshStorage();
@@ -2102,13 +2122,87 @@
     refreshStorage();
   }
 
-  // Keep audio + screen alive
-  let wakeLock = null;
+  // Keep the screen on while there's something to stay on for; otherwise let the phone's own auto-lock work.
+  const busy = () => !!(state && state.playing) || uploads > 0 || ytJobs.some((j) => !j.done);
+  let wakeLock = null, askingForLock = false, lockRefusedAt = 0;
   async function requestWakeLock() {
-    try {
-      if ("wakeLock" in navigator && document.visibilityState === "visible") wakeLock = await navigator.wakeLock.request("screen");
-    } catch {}
+    if (!busy()) {
+      const w = wakeLock;
+      wakeLock = null;
+      if (w) w.release().catch(() => {});
+      return;
+    }
+    if (askingForLock || Date.now() - lockRefusedAt < 30000 || (wakeLock && !wakeLock.released) || !("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+    askingForLock = true;
+    try { wakeLock = await navigator.wakeLock.request("screen"); } catch { lockRefusedAt = Date.now(); } // e.g. Low Power Mode
+    askingForLock = false;
   }
+
+  // ---------------------------------------------------------------------------
+  // Sleep. After 10 minutes with nothing playing and nobody using the room, this phone stops everything that
+  // drains it: the silent sound, the audio engine, every repeating check and the 2-second pings. The connection
+  // stays open with one tiny message a minute, which Cloudflare answers without waking the room. So a phone that
+  // is still running wakes by itself when somebody uses the room. A locked iPhone gets suspended by iOS once
+  // the silent sound stops, and wakes when the page is opened.
+  // ---------------------------------------------------------------------------
+  function napPing() {
+    clearTimeout(pingTimer);
+    if (Date.now() - heardAt > NAP_PING_MS * 2.5) { reconnectNow(); return; }
+    if (ws && ws.readyState === 1) ws.send(NAP_PING);
+    pingTimer = setTimeout(napPing, NAP_PING_MS);
+  }
+  function goToSleep() {
+    asleep = true;
+    for (const c of checks) clearInterval(c.timer);
+    updateStatus(); // tells the others
+    requestWakeLock(); // nothing to stay on for: lets go of the screen
+    stopPlayer();
+    cancelPreNext();
+    if (keepAlive) keepAlive.pause();
+    ctx.suspend().catch(() => {});
+    try { if (navigator.audioSession) navigator.audioSession.type = "auto"; } catch {}
+    try { navigator.mediaSession.playbackState = "none"; navigator.mediaSession.metadata = null; } catch {}
+    $("#unlock").classList.add("hidden");
+    $("#conn").textContent = NAP_TEXT;
+    clearTimeout(pingTimer);
+    pingTimer = setTimeout(napPing, NAP_PING_MS);
+  }
+  function wakeUp() {
+    usedAt = Date.now();
+    if (!asleep) return;
+    asleep = false;
+    wokeAt = usedAt;
+    for (const c of checks) c.timer = setInterval(c.fn, c.ms);
+    try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {}
+    startKeepAlive();
+    ctx.resume().catch(() => {});
+    clock.samples = []; clock.ready = false; // measure the clock again before playing anything
+    $("#conn").textContent = "Connected";
+    if (ws && ws.readyState === 1 && Date.now() - heardAt < NAP_PING_MS + 10000) {
+      lastMsgAt = performance.now(); // it has been quiet on purpose
+      startPinging();
+    } else reconnectNow();
+    if (state) applyState(state);
+    updateStatus();
+    requestWakeLock();
+    requestAnimationFrame(frame);
+  }
+  // Any change to the room means it's in use.
+  function onState(s) {
+    const changed = !state || s.v !== state.v;
+    if (changed) usedAt = Date.now();
+    if (asleep && (changed || s.playing)) { state = s; wakeUp(); return; }
+    if (asleep) { state = s; return; }
+    applyState(s);
+  }
+  for (const e of ["pointerdown", "keydown"]) document.addEventListener(e, () => { if (ctx) wakeUp(); }, true);
+  // iPhones may only bring the sound back during a tap
+  document.addEventListener("click", () => {
+    if (!ctx || Date.now() - wokeAt > 60000 || (ctx.state === "running" && !(keepAlive && keepAlive.paused))) return;
+    startKeepAlive();
+    ctx.resume().catch(() => {});
+  }, true);
+
   // ---------------------------------------------------------------------------
   // Watchdog: every second, check this phone is connected, its audio is alive,
   // the song is loaded, and that it is actually playing when it should be.
@@ -2117,8 +2211,11 @@
   let lastOutCt = 0, outStallTicks = 0, outSeenMoving = false;
   let stallTicks = 0;
   let autoFixes = 0;
-  setInterval(() => {
+  every(1000, () => {
     if (!ctx) return;
+    if (busy()) usedAt = Date.now();
+    else if (Date.now() - usedAt > napAfter) { goToSleep(); return; }
+    requestWakeLock();
     const visible = document.visibilityState === "visible";
     const now = performance.now();
 
@@ -2154,7 +2251,7 @@
     if (state && state.playing && !player && !streamCurrent()) reconcile();
 
     updateStatus();
-  }, 1000);
+  });
 
   // Full reset of this phone's audio (needs a tap, which is why it's a button)
   // Build a fresh audio engine. Must run inside a tap. Never waits on resume():
@@ -2216,6 +2313,7 @@
   $("#fixBtn").onclick = fixSound;
 
   function onCtxState() {
+    if (asleep) return;
     $("#unlock").classList.toggle("hidden", ctx.state === "running");
     updateStatus();
     if (ctx.state === "running" && player && state && state.playing && clock.ready && buffers.has(state.current)) {
@@ -2227,6 +2325,8 @@
   $("#unlockBtn").onclick = fixSound;
   function onWake() {
     if (document.visibilityState !== "visible" || !ctx) return;
+    if (asleep) { wakeUp(); return; }
+    usedAt = Date.now();
     clock.samples = []; // the phone may have slept; re-measure the clock
     if (!ws || ws.readyState !== 1) reconnectNow(); else startPinging();
     requestWakeLock();
@@ -2353,7 +2453,7 @@
   });
   $("#leaveBtn").onclick = () => { location.href = "/" + location.search; };
 
-  window.__debug = { get yt() { return yt; }, get ytLead() { return ytSeekLead; }, get ctx() { return ctx; }, get ws() { return ws; }, stopPlayer: () => stopPlayer() };
+  window.__debug = { get asleep() { return asleep; }, set napAfter(ms) { napAfter = ms; }, get keepAlive() { return keepAlive; }, get wakeLock() { return wakeLock; }, get yt() { return yt; }, get ytLead() { return ytSeekLead; }, get ctx() { return ctx; }, get ws() { return ws; }, stopPlayer: () => stopPlayer() };
   // test hook: song position this phone is sounding at wall-clock time W (ms)
   window.__sync = (W) => {
     if (!player) return null;

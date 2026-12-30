@@ -12,7 +12,7 @@
     if (s < 129600) return many(Math.round(s / 3600), "hour") + " ago";
     return many(Math.round(s / 86400), "day") + " ago";
   };
-  const STATUS = { playing: "Playing", ready: "Ready", loading: "Loading song", idle: "Waiting for a song", joining: "Joining", lining: "Lining up", stuck: "Not playing", muted: "No sound", error: "Couldn't load the song", needtap: "Needs a tap on the video", ad: "Catching up" };
+  const STATUS = { playing: "Playing", ready: "Ready", loading: "Loading song", idle: "Waiting for a song", joining: "Joining", lining: "Lining up", stuck: "Not playing", muted: "No sound", error: "Couldn't load the song", needtap: "Needs a tap on the video", ad: "Catching up", asleep: "Asleep" };
   const SIDE = { L: "left", R: "right", C: "middle" };
 
   let data = null, lastText = "", tab = "rooms", busy = false;

@@ -551,6 +551,8 @@
   const streamFailed = new Set();    // ids that failed streaming; fall back to full download
   let streamPlayer = null;
   let lastStreamErr = null;
+  const streamLag = 0.04;            // play() takes a moment to be heard
+  const wontDecode = new Set();      // songs this phone can only stream
   const STREAM_BUFFER_LEAD = 2.0;    // seconds of audio to have ready before starting
 
   function fetchRaw(id) {
@@ -669,11 +671,32 @@
     const sp = streamPlayer;
     if (!sp) return;
     streamPlayer = null;
+    endStream(sp);
+  }
+  function endStream(sp) {
     sp.stopped = true;
+    clearTimeout(sp.timer);
     try { sp.audio.pause(); } catch {}
     try { sp.audio.removeAttribute("src"); sp.audio.load(); } catch {}
-    try { sp.source.disconnect(); } catch {}
+    try { sp.source.disconnect(); sp.gain.disconnect(); } catch {}
     try { sp.audio.remove(); } catch {}
+  }
+  // The song has finished loading: carry on with the exact player, from the same moment.
+  // Streaming can't be placed exactly on a phone; the exact player can, and needs no corrections.
+  function handOver() {
+    const sp = streamCurrent();
+    if (!sp || !buffers.has(sp.id)) return;
+    const sounding = !sp.audio.paused;
+    streamPlayer = null;
+    lastStreamErr = null;
+    clearTimeout(sp.timer);
+    reconcile();
+    if (!sounding || !player) { endStream(sp); return; }
+    const c = player.startCtx, g = sp.gain.gain;
+    g.setValueAtTime(1, c);
+    g.linearRampToValueAtTime(0, c + 0.02);
+    sp.stopped = true;
+    setTimeout(() => endStream(sp), Math.max(0, c - ctx.currentTime) * 1000 + 150);
   }
   function streamFallback(sp, why) {
     if (streamPlayer !== sp) return;
@@ -701,17 +724,19 @@
     audio.className = "stream-audio";
     audio.src = streamUrlFor(t);
     document.body.appendChild(audio);
-    let source;
+    let source, gain;
     try {
       source = ctx.createMediaElementSource(audio);
-      source.connect(router.bus);
+      gain = ctx.createGain();
+      source.connect(gain);
+      gain.connect(router.bus);
     } catch (e) {
       try { audio.remove(); } catch {}
       streamFailed.add(t.id);
       console.warn("streaming unavailable:", e && e.message ? e.message : e);
       return null;
     }
-    const sp = { id: t.id, audio, source, gen: engineGen, stopped: false, lastErr: null, error: null };
+    const sp = { id: t.id, audio, source, gain, gen: engineGen, stopped: false, lastErr: null, error: null, lead: 0.4, timer: null, errs: [], quietUntil: 0, wait: 2000, playId: null };
     streamPlayer = sp;
     lastStreamErr = null;
     const alive = () => streamPlayer === sp && !sp.stopped;
@@ -755,50 +780,61 @@
       if (!a.paused) { try { a.pause(); } catch {} }
       return;
     }
-    const now = serverNow();
     const dur = isFinite(a.duration) && a.duration > 0 ? a.duration : (t.duration || 0);
-    // Fresh play/seek has a short server-side lead: prepare at zero and wait for it.
-    if (state.startAt > now + 120) {
-      if (!a.paused) { try { a.pause(); } catch {} }
-      if (a.readyState >= 1 && !a.seeking && Math.abs(a.currentTime) > 0.25) {
-        try { a.currentTime = 0; } catch {}
-      }
-      return;
+    if (sp.playId !== state.playId) { // new song, play or seek
+      sp.playId = state.playId;
+      clearTimeout(sp.timer); sp.timer = null;
+      sp.errs = []; sp.quietUntil = 0; sp.wait = 2000; sp.lead = 0.4;
     }
-    const expected = Math.max(0, (now - state.startAt) / 1000 + streamOutLat());
+    // where the song should be right now (below zero: it hasn't started yet)
+    const expected = (serverNow() - state.startAt) / 1000 + streamOutLat();
     if (dur && expected >= dur - 0.05) return;
+    if (a.seeking) return;
     if (a.paused) {
-      if (a.readyState < 2) return;
-      const want = Math.min(expected, dur ? Math.max(0, dur - 0.05) : expected);
-      if (Math.abs(a.currentTime - want) > 0.25 && !a.seeking) {
-        try { a.currentTime = want; } catch {}
-        return;
+      if (sp.timer || a.readyState < 2) return;
+      // Stop at a spot a little ahead, then press play when the room gets there.
+      const ahead = a.currentTime - expected;
+      if (ahead < streamLag || (ahead > 4 && a.currentTime > 0.05)) {
+        const target = Math.max(0, expected + sp.lead);
+        if (dur && target >= dur - 0.1) return;
+        if (Math.abs(a.currentTime - target) > 0.02) {
+          sp.lead = Math.min(3, sp.lead * 1.6); // slow to jump? aim further ahead next time
+          try { a.currentTime = target; } catch {}
+          return;
+        }
       }
-      if (a.seeking || !streamHasBuffer(a, a.currentTime)) return;
-      // Aim slightly ahead: play() takes a moment to start.
-      if (Math.abs(a.currentTime - want) < 0.2) {
-        try { a.currentTime = Math.max(0, want + 0.06); } catch {}
-      }
-      a.playbackRate = 1;
-      const p = a.play();
-      if (p && p.catch) p.catch((e) => {
-        if (e && e.name === "AbortError") return;
-        streamFallback(sp, e && e.name ? e.name : "play failed");
-      });
+      if (!streamHasBuffer(a, a.currentTime)) return;
+      const id = state.playId;
+      sp.timer = setTimeout(() => {
+        sp.timer = null;
+        if (streamPlayer !== sp || sp.stopped || !state || !state.playing || state.playId !== id || ctx.state !== "running") return;
+        a.playbackRate = 1;
+        sp.quietUntil = performance.now() + 700;
+        const p = a.play();
+        if (p && p.catch) p.catch((e) => {
+          if (e && e.name === "AbortError") return;
+          streamFallback(sp, e && e.name ? e.name : "play failed");
+        });
+      }, Math.max(0, ahead - streamLag) * 1000);
       return;
     }
+    // Playing. Every correction can be heard, so leave it alone unless it's clearly out, then wait longer each time.
+    // Small differences go away when the exact player takes over.
     const err = a.currentTime - expected;
-    sp.lastErr = err;
-    lastStreamErr = err;
-    if (Math.abs(err) > 0.3) {
-      try { a.currentTime = expected; } catch {}
-      if (a.playbackRate !== 1) a.playbackRate = 1;
-    } else if (Math.abs(err) > 0.03) {
-      const rate = Math.max(0.97, Math.min(1.03, 1 - err * 0.4));
-      if (Math.abs((a.playbackRate || 1) - rate) > 0.002) a.playbackRate = rate;
-    } else if (a.playbackRate !== 1) {
-      a.playbackRate = 1;
-    }
+    sp.lastErr = lastStreamErr = err;
+    if (a.readyState < 3) { sp.errs = []; sp.quietUntil = performance.now() + 700; return; } // out of data
+    if (performance.now() < sp.quietUntil) return;
+    sp.errs.push(err);
+    if (sp.errs.length < 5) return;
+    const med = [...sp.errs].sort((x, y) => x - y)[2];
+    sp.errs = [];
+    if (Math.abs(med) < 0.12) return;
+    sp.jumpLag = sp.jumpLag == null ? 0 : Math.max(0, Math.min(1.5, sp.jumpLag - med)); // how late the last jump landed
+    const target = expected + sp.jumpLag;
+    if (dur && target >= dur - 0.1) return;
+    sp.quietUntil = performance.now() + sp.wait;
+    sp.wait = Math.min(30000, sp.wait * 2);
+    try { a.currentTime = target; } catch {}
   }
   every(250, () => {
     if (streamPlayer) { streamTick(); updateStatus(); }
@@ -815,6 +851,39 @@
         if (loadingNextId === id) loadingNextId = null;
         prefetchAll();
       });
+  }
+
+  // While the start of a song streams, load all of it, then hand over to the exact player.
+  let behind = null;
+  async function loadBehind(id) {
+    if (wontDecode.has(id) || (behind && behind.id === id && behind.gen === engineGen)) return;
+    const job = behind = { id, gen: engineGen };
+    const mine = () => behind === job && job.gen === engineGen && state && state.current === id;
+    try {
+      // the stream goes first: wait until it has a good stretch ready (or 8 s)
+      for (let i = 0; i < 32 && mine() && !raw.has(id); i++) {
+        const sp = streamCurrent(), a = sp && sp.audio;
+        if (a && a.readyState >= 2) {
+          const end = streamBufferedEnd(a, a.currentTime);
+          if (end > a.currentTime + 10 || (a.duration > 0 && end >= a.duration - 0.5)) break;
+        }
+        await sleep(250);
+      }
+      if (!mine()) return;
+      const b = await ensureDecoded(id);
+      if (!mine()) return;
+      const t = trackById(id);
+      if (t && !t.duration) send({ type: "duration", id, duration: b.duration });
+      handOver();
+      updateStatus();
+      const next = nextTrackId(state.tracks.findIndex((x) => x.id === id));
+      if (next && !isYT(trackById(next))) prefetchNext(next); else prefetchAll();
+    } catch (e) {
+      console.warn("can't load the whole song, so it keeps streaming:", e && e.message);
+      if (mine()) wontDecode.add(id);
+    } finally {
+      if (behind === job) behind = null;
+    }
   }
 
   async function loadCurrent() {
@@ -853,6 +922,7 @@
       if (ensureStream(curT)) {
         streamTick();
         updateStatus();
+        loadBehind(id);
         return;
       }
     }
@@ -2276,6 +2346,7 @@
 
   let fixCheckTimer = null;
   function fixSound() {
+    wontDecode.clear();
     const btn = $("#fixBtn");
     btn.textContent = "Fixing…";
     resetYT();

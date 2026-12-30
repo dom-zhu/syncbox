@@ -84,7 +84,11 @@
   function outTS() {
     if (ctx.getOutputTimestamp) {
       const t = ctx.getOutputTimestamp();
-      if (t && t.performanceTime > 0 && t.contextTime > 0) return { c: t.contextTime, p: t.performanceTime };
+      if (t && t.performanceTime > 0 && t.contextTime > 0) {
+        // some phones keep giving an old report after a hiccup; using it would put the song seconds off
+        const behindBy = ctx.currentTime - (t.contextTime + (performance.now() - t.performanceTime) / 1000);
+        if (behindBy > -0.3 && behindBy < 1.5) return { c: t.contextTime, p: t.performanceTime };
+      }
     }
     const lat = ctx.outputLatency || ctx.baseLatency || 0;
     return { c: ctx.currentTime, p: performance.now() + lat * 1000 };
@@ -551,9 +555,29 @@
   const streamFailed = new Set();    // ids that failed streaming; fall back to full download
   let streamPlayer = null;
   let lastStreamErr = null;
-  const streamLag = 0.04;            // play() takes a moment to be heard
+  let streamLag = Number(localStorage.getItem("streamLag")) || 0.04; // play() takes a moment to be heard; measured on this phone
   const wontDecode = new Set();      // songs this phone can only stream
   const STREAM_BUFFER_LEAD = 2.0;    // seconds of audio to have ready before starting
+
+  const coming = new Map(); // id -> { t0, got, size } while a song is downloading
+  async function readAll(id, r) {
+    const size = Number(r.headers.get("content-length")) || (trackById(id) || {}).size || 0;
+    if (!size || !r.body || !r.body.getReader) return r.arrayBuffer();
+    const p = { t0: performance.now(), got: 0, size }, rd = r.body.getReader(), parts = [];
+    coming.set(id, p);
+    try {
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        parts.push(value);
+        p.got += value.length;
+      }
+    } finally { if (coming.get(id) === p) coming.delete(id); }
+    const out = new Uint8Array(p.got);
+    let o = 0;
+    for (const x of parts) { out.set(x, o); o += x.length; }
+    return out.buffer;
+  }
 
   function fetchRaw(id) {
     if (!raw.has(id)) {
@@ -561,7 +585,7 @@
         for (let i = 0; i < 40; i++) {
           try {
             const r = await fetch("/api/song/" + id);
-            if (r.ok) return await r.arrayBuffer();
+            if (r.ok) return await readAll(id, r);
             if (r.status !== 404) throw new Error(`download failed (HTTP ${r.status})`);
           } catch (e) {
             if (i > 5) throw new Error(/download/.test(e.message) ? e.message : `download failed (${e.message || e.name})`);
@@ -676,6 +700,7 @@
   function endStream(sp) {
     sp.stopped = true;
     clearTimeout(sp.timer);
+    clearTimeout(sp.swap);
     try { sp.audio.pause(); } catch {}
     try { sp.audio.removeAttribute("src"); sp.audio.load(); } catch {}
     try { sp.source.disconnect(); sp.gain.disconnect(); } catch {}
@@ -686,7 +711,18 @@
   function handOver() {
     const sp = streamCurrent();
     if (!sp || !buffers.has(sp.id)) return;
+    clearTimeout(sp.swap);
     const sounding = !sp.audio.paused;
+    if (sounding && state.playing && ctx.state === "running") {
+      const S = serverNow() + 150, c = ctxAtServer(S);
+      const exact = (S - state.startAt) / 1000, streamed = sp.audio.currentTime + (c - ctx.currentTime);
+      // a long song is unpacked in sections: have the right one ready first
+      const b = buffers.get(sp.id), k = b.isLong && b.segOf((exact + 0.5) * b.sr);
+      if (b.isLong && !b.segs.has(k)) { b.want([k, k + 1]); sp.swap = setTimeout(handOver, 300); return; }
+      sp.swaps = (sp.swaps || 0) + 1;
+      // Far apart although the stream is on time: the phone's report of its audio position is out of date. Ask again shortly.
+      if (Math.abs(exact - streamed) > 0.6 && Math.abs(sp.lastErr || 0) < 0.6 && sp.swaps < 12) { sp.swap = setTimeout(handOver, 500); return; }
+    }
     streamPlayer = null;
     lastStreamErr = null;
     clearTimeout(sp.timer);
@@ -784,7 +820,7 @@
     if (sp.playId !== state.playId) { // new song, play or seek
       sp.playId = state.playId;
       clearTimeout(sp.timer); sp.timer = null;
-      sp.errs = []; sp.quietUntil = 0; sp.wait = 2000; sp.lead = 0.4;
+      sp.errs = []; sp.quietUntil = 0; sp.wait = 2000; sp.lead = 0.4; sp.measured = false;
     }
     // where the song should be right now (below zero: it hasn't started yet)
     const expected = (serverNow() - state.startAt) / 1000 + streamOutLat();
@@ -828,6 +864,8 @@
     if (sp.errs.length < 5) return;
     const med = [...sp.errs].sort((x, y) => x - y)[2];
     sp.errs = [];
+    if (!sp.measured) { sp.measured = true; streamLag = Math.max(0, Math.min(1, streamLag - med)); localStorage.setItem("streamLag", streamLag.toFixed(3)); } // start the next one earlier
+    if (Math.abs(med) < 0.6 && !wontDecode.has(sp.id)) return; // the exact player will take over
     if (Math.abs(med) < 0.12) return;
     sp.jumpLag = sp.jumpLag == null ? 0 : Math.max(0, Math.min(1.5, sp.jumpLag - med)); // how late the last jump landed
     const target = expected + sp.jumpLag;
@@ -838,6 +876,7 @@
   }
   every(250, () => {
     if (streamPlayer) { streamTick(); updateStatus(); }
+    else if (behind || (state && wontDecode.has(state.current))) tryStream();
   });
 
   function prefetchNext(id) {
@@ -853,37 +892,49 @@
       });
   }
 
-  // While the start of a song streams, load all of it, then hand over to the exact player.
-  let behind = null;
-  async function loadBehind(id) {
+  // The exact player needs the whole song, so that is always loaded, starting as soon as the song is picked. Streaming
+  // is only for when somebody pressed play and the rest of the download would still take a while (big song, slow
+  // connection): switching from one to the other is never as smooth as not having to.
+  let behind = null; // { id, gen, since, ready }
+  function streamInstead(id) {
+    if (!state || !state.playing || !clock.ready || buffers.has(id) || streamCurrent()) return false;
+    if (wontDecode.has(id)) return true;
+    const now = performance.now(), waited = Math.min(now - behind.since, serverNow() - state.startAt);
+    const p = coming.get(id);
+    if (!p) return waited > 6000; // no answer yet, or unpacking
+    const took = now - p.t0;
+    if (took < 400) return false;
+    return p.got ? (took * (p.size - p.got)) / p.got > 4000 : took > 2000;
+  }
+  function loadExact(id) {
     if (wontDecode.has(id) || (behind && behind.id === id && behind.gen === engineGen)) return;
-    const job = behind = { id, gen: engineGen };
+    const job = behind = { id, gen: engineGen, since: performance.now() };
     const mine = () => behind === job && job.gen === engineGen && state && state.current === id;
-    try {
-      // the stream goes first: wait until it has a good stretch ready (or 8 s)
-      for (let i = 0; i < 32 && mine() && !raw.has(id); i++) {
-        const sp = streamCurrent(), a = sp && sp.audio;
-        if (a && a.readyState >= 2) {
-          const end = streamBufferedEnd(a, a.currentTime);
-          if (end > a.currentTime + 10 || (a.duration > 0 && end >= a.duration - 0.5)) break;
-        }
-        await sleep(250);
-      }
+    ensureDecoded(id).then((b) => {
       if (!mine()) return;
-      const b = await ensureDecoded(id);
-      if (!mine()) return;
+      behind = null;
       const t = trackById(id);
       if (t && !t.duration) send({ type: "duration", id, duration: b.duration });
-      handOver();
+      if (streamCurrent()) handOver(); else reconcile();
       updateStatus();
       const next = nextTrackId(state.tracks.findIndex((x) => x.id === id));
       if (next && !isYT(trackById(next))) prefetchNext(next); else prefetchAll();
-    } catch (e) {
-      console.warn("can't load the whole song, so it keeps streaming:", e && e.message);
-      if (mine()) wontDecode.add(id);
-    } finally {
-      if (behind === job) behind = null;
-    }
+    }).catch((e) => {
+      if (!mine()) return;
+      behind = null;
+      console.warn("can't load the whole song, so it will be streamed:", e && e.message);
+      wontDecode.add(id);
+      loadCurrent();
+    });
+  }
+  // the song isn't ready for the exact player yet
+  function tryStream() {
+    const t = curTrack();
+    if (!t || !streamCanUse(t) || !(behind || wontDecode.has(t.id)) || !streamInstead(t.id)) return;
+    stopPlayer();
+    cancelPreNext();
+    if (ensureStream(t)) streamTick();
+    updateStatus();
   }
 
   async function loadCurrent() {
@@ -911,21 +962,18 @@
       if (nextIsAudio) prefetchNext(next);
       return;
     }
-    // Not decoded yet? Stream it now (buffered a couple of seconds) instead of
-    // waiting for the whole file. Decoded buffers still use the exact path.
     if (!buffers.has(id) && streamCanUse(curT)) {
-      stopPlayer();
-      cancelPreNext();
+      if (streamPlayer && streamPlayer.id !== id) stopStream();
       loadingCurrentId = null;
       loadError = false;
       loadErrorWhy = "";
-      if (ensureStream(curT)) {
-        streamTick();
-        updateStatus();
-        loadBehind(id);
-        return;
-      }
+      loadExact(id);
+      if (!streamCurrent()) reconcile(); // stops the previous song
+      tryStream();
+      updateStatus();
+      return;
     }
+    if (streamCurrent()) { handOver(); updateStatus(); return; } // loaded, but still streaming
     // Exact-buffer path (already decoded, or streaming unavailable/failed).
     stopStream();
     loadError = false;
@@ -957,11 +1005,11 @@
 
   let prefetching = false;
   async function prefetchAll() {
-    if (prefetching || loadingCurrentId || loadingNextId || streamCurrent()) return;
+    if (prefetching || loadingCurrentId || behind || loadingNextId || streamCurrent()) return;
     prefetching = true;
     try {
       for (;;) {
-        if (loadingCurrentId || loadingNextId || streamCurrent()) break; // current/next get the bandwidth first
+        if (loadingCurrentId || behind || loadingNextId || streamCurrent()) break; // current/next get the bandwidth first
         let cached = 0;
         for (const k of raw.keys()) cached += (trackById(k) || {}).size || 0;
         if (cached > PREFETCH_TOTAL) break;
@@ -2399,7 +2447,7 @@
     if (asleep) { wakeUp(); return; }
     usedAt = Date.now();
     clock.samples = []; // the phone may have slept; re-measure the clock
-    if (!ws || ws.readyState !== 1) reconnectNow(); else startPinging();
+    if (!ws || ws.readyState > 1) reconnectNow(); else if (ws.readyState === 1) startPinging();
     requestWakeLock();
     ctx.resume().catch(() => {}).finally(() => {
       onCtxState();
@@ -2407,7 +2455,7 @@
   }
   document.addEventListener("visibilitychange", onWake);
   window.addEventListener("pageshow", onWake);
-  window.addEventListener("online", () => { if (ctx) reconnectNow(); });
+  window.addEventListener("online", () => { if (ctx && !(ws && ws.readyState === 0 && performance.now() - connectedAt < 3000)) reconnectNow(); });
 
   // iPhones: a silent looping <audio> keeps the page registered as a music player,
   // so iOS doesn't quietly cut the sound (and the silent switch doesn't mute it).

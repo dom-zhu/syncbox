@@ -7,6 +7,9 @@ const MAX_FILE = 100 * 1024 * 1024; // per song
 const STORAGE_CAP = 9 * 1000 * 1000 * 1000; // all rooms together
 const WRITES_PER_DAY = 30000; // pieces uploaded
 const PENDING_MS = 6 * 3600 * 1000; // unfinished uploads are cleaned up after this
+const UNPLAYED_MS = 30 * 864e5; // songs nobody has played for this long are deleted, unless someone keeps them
+const WARN_MS = 7 * 864e5;      // and say so in the list this long before
+const SWEEP_MS = 864e5;         // how often that's checked
 const ADMIN_DAYS = 30;       // how long an admin stays signed in
 const TRY_MS = 15 * 60 * 1000; // wrong admin passwords are counted over this long:
 const TRIES = 10;            // from everyone together
@@ -55,6 +58,10 @@ export class Directory extends DurableObject {
         }
         await st.put("adopted", true);
       }
+      // songs from before unused ones were deleted get their full time from now
+      this.since = await st.get("since");
+      if (!this.since) await st.put("since", (this.since = Date.now()));
+      if (!(await st.getAlarm())) await st.setAlarm(Date.now() + PENDING_MS);
       this.songs = songs;
     })().catch((e) => { this.loading = null; throw e; }));
   }
@@ -84,7 +91,6 @@ export class Directory extends DurableObject {
     if (old) return !old.refs.length && old.size === size && old.chunks === chunks ? "ok" : "taken"; // sending the first piece again
     if ((await this.used()) + size > STORAGE_CAP) return "full";
     await this.put(id, { size, chunks, refs: [], at: Date.now() });
-    if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
     return "ok";
   }
 
@@ -108,8 +114,8 @@ export class Directory extends DurableObject {
     const ok = [];
     for (const id of ids) {
       const r = this.songs.get(id);
-      if (!r) continue;
-      if (!r.refs.includes(room)) await this.put(id, { ...r, refs: [...r.refs, room] });
+      if (!r || this.dying?.has(id)) continue;
+      if (!r.refs.includes(room)) await this.put(id, { ...r, refs: [...r.refs, room], at: Date.now() });
       ok.push(id);
     }
     return ok;
@@ -192,13 +198,12 @@ export class Directory extends DurableObject {
 
   async purge(id) {
     const r = this.songs.get(id);
+    (this.dying ||= new Set()).add(id); // no room can take it while its file is being deleted
     try {
       const keys = r.chunks ? Array.from({ length: r.chunks }, (_, k) => `${id}:${k}`) : [id];
       await this.env.FILES.delete(keys);
-    } catch (e) { // keep the record and try again later
-      if (!(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
-      return;
-    }
+    } catch (e) { return; } // keep the record; the alarm tries again
+    finally { this.dying.delete(id); }
     if (this.songs.get(id)?.refs.length) return;
     this.songs.delete(id);
     await this.ctx.storage.delete("song:" + id);
@@ -207,7 +212,43 @@ export class Directory extends DurableObject {
   async alarm() {
     await this.ready();
     for (const [id, r] of [...this.songs]) if (!r.refs.length && Date.now() - r.at >= PENDING_MS) await this.purge(id);
-    if ([...this.songs.values()].some((r) => !r.refs.length)) await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+    try {
+      if (Date.now() - ((await this.ctx.storage.get("sweptAt")) || 0) >= SWEEP_MS) await this.sweep();
+    } catch (e) { console.error("sweep", e); } // nothing lost: it runs again next time
+    await this.ctx.storage.setAlarm(Date.now() + PENDING_MS);
+  }
+
+  // Delete songs nobody has played for a month. The rooms know what was played and what someone wants
+  // to keep, so they are all asked first. A song in a room that doesn't answer is left alone.
+  async sweep() {
+    const now = Date.now(), rooms = new Map(), last = new Map(), safe = new Set();
+    for (const [id, r] of this.songs) for (const name of r.refs) rooms.set(name, [...(rooms.get(name) || []), id]);
+    const stub = (name) => this.env.ROOM.get(this.env.ROOM.idFromName(name));
+    await inBatches([...rooms], async ([name, ids]) => {
+      try {
+        for (const u of await stub(name).songUse()) {
+          if (u.keep) safe.add(u.id);
+          last.set(u.id, Math.max(last.get(u.id) || 0, u.last));
+        }
+      } catch (e) { console.error("sweep: no answer from a room", e); ids.forEach((id) => safe.add(id)); }
+    });
+    const goes = (id) => (safe.has(id) ? Infinity : Math.max(this.since, this.songs.get(id).at || 0, last.get(id) || 0) + UNPLAYED_MS);
+    const due = new Set([...this.songs].filter(([id, r]) => r.refs.length && goes(id) <= now).map(([id]) => id));
+    // Each room greys out the titles, then lets go of the songs. The file goes when no room is left, so it
+    // stays if a room says no after all (played just now) or got the song in the meantime.
+    let n = 0;
+    await inBatches([...rooms], async ([name, ids]) => {
+      const soon = Object.fromEntries(ids.filter((id) => !due.has(id) && goes(id) - now <= WARN_MS).map((id) => [id, goes(id)]));
+      const mine = ids.filter((id) => due.has(id));
+      try {
+        const no = await stub(name).expire(mine, soon);
+        const gone = mine.filter((id) => !no.includes(id));
+        await this.release(gone.map((id) => ({ id })), name);
+        n += gone.length;
+      } catch (e) { console.error("sweep: couldn't tell a room", e); }
+    });
+    await this.ctx.storage.put("sweptAt", now);
+    if (n) console.log("sweep: let go of", n, "unplayed songs");
   }
 }
 
@@ -239,7 +280,7 @@ export class Room extends DurableObject {
     const { code, name, tracks, current, playing, stereo } = this.s;
     if (!code) return null;
     return { code, name, current, playing, stereo: !!stereo, seen: this.seen, members: this.members(),
-      tracks: tracks.map(({ id, name, by, size, kind, duration, about, added }) => ({ id, name, by, size: size || 0, kind, duration: duration || about || 0, added: added || 0 })) };
+      tracks: tracks.filter((t) => !t.gone).map(({ id, name, by, size, kind, duration, about, added }) => ({ id, name, by, size: size || 0, kind, duration: duration || about || 0, added: added || 0 })) };
   }
 
   // everyone out, songs gone. The original room has a fixed code, so it has to remember that it was closed.
@@ -292,16 +333,59 @@ export class Room extends DurableObject {
     if (!gone.length) return null;
     if (ids.has(s.current)) {
       const idx = s.tracks.findIndex((t) => t.id === s.current);
-      const n = s.tracks.slice(idx).find((t) => !ids.has(t.id)) || s.tracks.slice(0, idx).reverse().find((t) => !ids.has(t.id));
+      const ok = (t) => !ids.has(t.id) && !t.gone;
+      const n = s.tracks.slice(idx).find(ok) || s.tracks.slice(0, idx).reverse().find(ok);
       this.goTo(n ? n.id : null, now, false);
     }
     s.tracks = s.tracks.filter((t) => !ids.has(t.id));
-    return gone.filter((t) => t.kind !== "youtube").map(({ id, size, chunks }) => ({ id, size, chunks }));
+    return gone.filter((t) => t.kind !== "youtube" && !t.gone).map(({ id, size, chunks }) => ({ id, size, chunks }));
   }
 
   exists() { return !!this.s.code; }
-  uploads() { return this.s.tracks.filter((t) => t.kind !== "youtube"); }
-  tracksById(ids) { return this.s.tracks.filter((t) => ids.includes(t.id)); }
+  uploads() { return this.s.tracks.filter((t) => t.kind !== "youtube" && !t.gone); }
+
+  // for Directory.sweep: when each stored song was last played (or added) here, and whether it's kept
+  songUse() { return this.uploads().map((t) => ({ id: t.id, keep: !!t.keep, last: Math.max(t.played || 0, t.added || 0) })); }
+
+  // These songs' files are about to be deleted: only their titles stay. "soon" says when others will go.
+  // Returns the ones that must stay after all.
+  async expire(ids, soon) {
+    const s = this.s, due = new Set(ids), no = [];
+    let changed = false;
+    for (const t of this.uploads()) {
+      if (due.has(t.id)) {
+        if (t.keep || Date.now() - (t.played || 0) < UNPLAYED_MS) { no.push(t.id); continue; }
+        Object.assign(t, { gone: true, size: 0, chunks: 0 });
+        delete t.goes;
+        changed = true;
+      } else if (soon[t.id] !== t.goes) {
+        if (soon[t.id]) t.goes = soon[t.id]; else delete t.goes;
+        changed = true;
+      }
+    }
+    const i = s.tracks.findIndex((t) => t.id === s.current);
+    if (i >= 0 && s.tracks[i].gone) this.goTo(this.step(i, 1, true)?.id || null, Date.now(), false);
+    if (changed) await this.save();
+    return no;
+  }
+
+  // the nearest song that can be played after (or before) this place in the list
+  step(from, by, wrap) {
+    const l = this.s.tracks, n = l.length;
+    for (let k = 1; k <= n; k++) {
+      let i = from + by * k;
+      if (i < 0 || i >= n) { if (!wrap) return null; i = ((i % n) + n) % n; }
+      if (!l[i].gone) return l[i];
+    }
+    return null;
+  }
+  // a song starts playing: its time starts again
+  used(t, now) {
+    if (!t) return;
+    t.played = now;
+    delete t.goes;
+  }
+  tracksById(ids) { return this.s.tracks.filter((t) => ids.includes(t.id) && !t.gone); }
 
   async fetch(request) {
     if (!this.s.code) return new Response("No such room", { status: 404 });
@@ -335,9 +419,12 @@ export class Room extends DurableObject {
   async addTracks(tracks) {
     const s = this.s;
     if (!s.code) return null;
-    const fresh = tracks.filter((t) => !s.tracks.some((x) => x.id === t.id)).map((t) => ({ ...t, added: Date.now() }));
+    const fresh = tracks.filter((t) => !s.tracks.some((x) => x.id === t.id)).map(({ keep, goes, played, ...t }) => ({ ...t, added: Date.now() }));
     if (!fresh.length) return 0;
-    s.tracks.push(...fresh);
+    for (const t of fresh) { // added again after its file was deleted: goes back to its old place
+      const i = s.tracks.findIndex((x) => x.gone && x.name.trim().toLowerCase() === t.name.trim().toLowerCase());
+      if (i >= 0) s.tracks[i] = t; else s.tracks.push(t);
+    }
     if (!s.current) {
       s.current = fresh[0].id;
       s.playing = false;
@@ -387,6 +474,7 @@ export class Room extends DurableObject {
     s.pausePos = 0;
     s.playing = !!(id && play);
     const t = s.tracks.find((t) => t.id === id);
+    if (s.playing) this.used(t, now);
     if (s.playing) s.startAt = now + (t && t.kind === "youtube" ? YT_LOAD_LEAD_MS : LOAD_LEAD_MS);
     s.playId++;
   }
@@ -434,13 +522,14 @@ export class Room extends DurableObject {
     const idx = s.tracks.findIndex((t) => t.id === s.current);
     switch (m.type) {
       case "load": {
-        if (!s.tracks.some((t) => t.id === m.id)) return;
+        if (!s.tracks.some((t) => t.id === m.id && !t.gone)) return;
         this.goTo(m.id, now, true);
         break;
       }
       case "play": {
         if (!s.current || s.playing) return;
         s.playing = true;
+        this.used(s.tracks[idx], now);
         s.startAt = now + this.lead() - s.pausePos * 1000;
         s.playId++;
         break;
@@ -459,21 +548,20 @@ export class Room extends DurableObject {
       }
       case "next": {
         if (!s.tracks.length) return;
-        let ni = idx + 1;
-        if (ni >= s.tracks.length && (s.repeat === "all" || s.repeat === "one")) ni = 0;
-        const n = s.tracks[ni];
+        const n = this.step(idx, 1, s.repeat === "all" || s.repeat === "one");
         if (!n) return;
         this.goTo(n.id, now, s.playing);
         break;
       }
       case "prev": {
+        const before = this.step(idx, -1, false), last = this.step(s.tracks.length, -1, false);
         if (this.pos(now) > 3) {
           if (s.playing) s.startAt = now + this.lead(); else s.pausePos = 0;
           s.playId++;
-        } else if (idx > 0) {
-          this.goTo(s.tracks[idx - 1].id, now, s.playing);
-        } else if (s.repeat !== "off" && s.tracks.length > 1) {
-          this.goTo(s.tracks[s.tracks.length - 1].id, now, s.playing);
+        } else if (before) {
+          this.goTo(before.id, now, s.playing);
+        } else if (s.repeat !== "off" && last && last.id !== s.current) {
+          this.goTo(last.id, now, s.playing);
         } else {
           if (s.playing) s.startAt = now + this.lead(); else s.pausePos = 0;
           s.playId++;
@@ -490,9 +578,7 @@ export class Room extends DurableObject {
           if (cur.duration && cur.kind !== "youtube") s.startAt = s.startAt0 + cur.duration * 1000;
           break;
         }
-        let ni = idx + 1;
-        if (ni >= s.tracks.length) ni = mode === "all" ? 0 : -1;
-        const n = ni >= 0 ? s.tracks[ni] : null;
+        const n = this.step(idx, 1, mode === "all");
         if (n) {
           this.goTo(n.id, now, true);
           // next song starts exactly when this one ended, so phones that queued it
@@ -504,6 +590,16 @@ export class Room extends DurableObject {
       case "repeat": {
         if (!["off", "all", "one"].includes(m.mode)) return;
         s.repeat = m.mode;
+        break;
+      }
+      case "keep": { // never delete these, however long they go unplayed
+        const ids = new Set(Array.isArray(m.ids) ? m.ids : []);
+        const list = this.uploads().filter((t) => ids.has(t.id) && !!t.keep !== !!m.on);
+        if (!list.length) return;
+        for (const t of list) {
+          if (m.on) { t.keep = true; delete t.goes; }
+          else { delete t.keep; t.played = Math.max(t.played || 0, now); } // a full month from now
+        }
         break;
       }
       case "volume": {
@@ -518,7 +614,7 @@ export class Room extends DurableObject {
       }
       case "duration": {
         const t = s.tracks.find((t) => t.id === m.id);
-        if (!t || t.duration || !(m.duration > 0)) return;
+        if (!t || t.gone || t.duration || !(m.duration > 0)) return;
         t.duration = Number(m.duration);
         break;
       }

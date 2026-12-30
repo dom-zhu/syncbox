@@ -196,8 +196,9 @@
     if (!state || !state.tracks || !state.tracks.length) return null;
     const mode = repeatMode();
     if (mode === "one" && idx >= 0) return state.tracks[idx].id;
-    if (idx + 1 < state.tracks.length) return state.tracks[idx + 1].id;
-    if (mode === "all") return state.tracks[0].id;
+    const after = state.tracks.slice(idx + 1).find((t) => !t.gone);
+    if (after) return after.id;
+    if (mode === "all") return (state.tracks.find((t) => !t.gone) || { id: null }).id;
     return null;
   }
   function effectiveSide() {
@@ -1020,7 +1021,7 @@
         const ordered = curIdx >= 0
           ? [...state.tracks.slice(curIdx + 1), ...state.tracks.slice(0, curIdx)]
           : state.tracks;
-        const t = ordered.find((t) => !isYT(t) && !raw.has(t.id) && (t.size || 0) <= PREFETCH_MAX);
+        const t = ordered.find((t) => !isYT(t) && !t.gone && !raw.has(t.id) && (t.size || 0) <= PREFETCH_MAX);
         if (!t) break;
         await fetchRaw(t.id).catch(() => {});
         if (!raw.has(t.id)) break; // failed; try again on next update
@@ -1253,6 +1254,8 @@
     if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; }
     sel.value = view.filter;
   }
+  const STAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z"/></svg>';
+  const goesIn = (at) => { const d = Math.round((at - serverNow()) / 864e5); return d < 1 ? "deleted today unless played" : `deleted in ${d} day${d > 1 ? "s" : ""} unless played`; };
   const GRIP = '<svg viewBox="0 0 24 24" aria-hidden="true"><path stroke="currentColor" stroke-width="2.5" stroke-linecap="round" d="M5 9h14M5 15h14"/></svg>';
   const TICK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="m5 13 5 5 9-11"/></svg>';
   function renderTracks() {
@@ -1274,7 +1277,11 @@
     $("#selBar").classList.toggle("hidden", !view.selecting);
     const n = view.picked.size;
     $("#selSend").textContent = n ? `Send ${n}…` : "Send…";
-    $("#selSend").disabled = $("#selDel").disabled = !n;
+    $("#selDel").disabled = !n;
+    $("#selSend").disabled = ![...view.picked].map(trackById).some((t) => t && !t.gone);
+    const files = [...view.picked].map(trackById).filter((t) => t && !isYT(t) && !t.gone);
+    $("#selKeep").disabled = !files.length;
+    $("#selKeep").textContent = files.length && files.every((t) => t.keep) ? "Unkeep" : "Keep";
     $("#selAll").textContent = list.length && list.every((t) => view.picked.has(t.id)) ? "None" : "All";
     const canDrag = !view.selecting && view.sort === "order" && view.filter === "all" && !view.q.trim() && total > 1;
     const ul = $("#tracks");
@@ -1286,16 +1293,22 @@
       const facts = [lengthOf(t) ? fmt(lengthOf(t)) : "–:––"];
       if (view.sort === "big" && t.size) facts.push(mb(t.size));
       if (t.by) facts.push("added by " + esc(t.by));
+      if (t.keep) facts.push("kept");
+      if (t.goes) facts.push(`<span class="goes">${goesIn(t.goes)}</span>`);
+      if (t.gone) { li.classList.add("gone"); facts.splice(0, facts.length, "Deleted: not played for 30 days. Add it again to bring it back."); }
+      const canKeep = !isYT(t) && !t.gone;
       li.innerHTML = `${view.selecting ? `<span class="check">${TICK}</span>` : canDrag ? `<span class="grip" title="Drag to rearrange">${GRIP}</span>` : ""}
         <div class="meta"><div class="name">${esc(t.name)}</div>
         <div class="muted small">${isYT(t) ? '<span class="ytBadge">YouTube</span> ' : ""}${facts.join(" · ")}</div></div>
-        ${view.selecting ? "" : '<button class="del" aria-label="Remove">×</button>'}`;
+        ${view.selecting ? "" : (canKeep ? `<button class="keep" aria-pressed="${!!t.keep}" aria-label="Keep" title="${t.keep ? "Kept: never deleted" : "Keep: don't delete this song when it isn't played"}">${STAR}</button>` : "") + '<button class="del" aria-label="Remove">×</button>'}`;
       if (view.selecting) {
         li.setAttribute("role", "checkbox");
         li.setAttribute("aria-checked", String(view.picked.has(t.id)));
         li.onclick = () => { if (!view.picked.delete(t.id)) view.picked.add(t.id); renderTracks(); };
       } else {
-        li.onclick = () => send({ type: "load", id: t.id });
+        if (!t.gone) li.onclick = () => send({ type: "load", id: t.id });
+        const keep = li.querySelector(".keep");
+        if (keep) keep.onclick = (e) => { e.stopPropagation(); send({ type: "keep", ids: [t.id], on: !t.keep }); };
         li.querySelector(".del").onclick = (e) => {
           e.stopPropagation();
           if (confirm(`Remove "${t.name}" from this room for everyone?`)) send({ type: "remove", id: t.id });
@@ -1370,6 +1383,11 @@
     renderTracks();
   };
   const songs = (n) => `${n} song${n === 1 ? "" : "s"}`;
+  $("#selKeep").onclick = () => {
+    const files = [...view.picked].map(trackById).filter((t) => t && !isYT(t) && !t.gone);
+    send({ type: "keep", ids: files.map((t) => t.id), on: !files.every((t) => t.keep) });
+    setSelecting(false);
+  };
   $("#selDel").onclick = () => {
     if (!confirm(`Remove ${songs(view.picked.size)} from this room for everyone?`)) return;
     send({ type: "remove", ids: [...view.picked] });
